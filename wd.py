@@ -2502,61 +2502,111 @@ def convex_hull(pts: list[tuple[float, float]]) -> list[tuple[float, float]]:
     return lower[:-1] + upper[:-1]
 
 
-def coverage_area(fixes: list[tuple[float, float]], centre: tuple[float, float], pad_m: float = 20.0):
-    """The area a network was heard over: the convex hull of its GPS fixes, padded by pad_m so
-    a single fix or a straight road still makes a shape. Fixes far beyond the rest (GPS jumps)
-    are dropped. Returns (polygon as [(lat, lon)], reach in metres from centre, fixes used)."""
+COVERAGE_PLACE_M = 300     # fixes within this of each other are one place
+
+
+def coverage_area(fixes, centre: tuple[float, float], pad_m: float = 20.0):
+    """Where a network was heard: one padded convex hull per place, where a place is a set of
+    GPS fixes within COVERAGE_PLACE_M of each other (a tag seen on three drives gets three
+    areas, not a sliver joining them). With 10+ fixes, a lone fix more than a kilometre from
+    all the others is treated as a GPS jump and dropped, and so are fixes far beyond the rest
+    of their place. Returns (rings as [[(lat, lon), ...], ...], reach in metres from centre,
+    fixes used, number of places)."""
     import math
     clat, clon = centre
     kx = 111320.0 * math.cos(math.radians(clat))
     ky = 110540.0
-    xy = [((lo - clon) * kx, (la - clat) * ky) for la, lo in fixes]
+    xy = [((f[1] - clon) * kx, (f[0] - clat) * ky) for f in fixes]
     if not xy:
-        return None, 0.0, 0
-    dist = sorted(math.hypot(x, y) for x, y in xy)
-    if len(dist) >= 10:   # drop outliers: beyond 1.5 x the 90th percentile distance
-        cutoff = max(dist[int(0.9 * (len(dist) - 1))] * 1.5, 50.0)
-        xy = [(x, y) for x, y in xy if math.hypot(x, y) <= cutoff]
-    hull = convex_hull(xy)
-    ring = [(x + pad_m * math.cos(a), y + pad_m * math.sin(a))
-            for x, y in hull for a in (i * math.pi / 4 for i in range(8))]
-    poly = convex_hull(ring)
-    reach = max(math.hypot(x, y) for x, y in xy)
-    return [(clat + y / ky, clon + x / kx) for x, y in poly], reach, len(xy)
+        return None, 0.0, 0, 0
+    # places: single-linkage on a grid, so a road heard end to end stays one place
+    cell = COVERAGE_PLACE_M
+    grid: dict = {}
+    for i, (x, y) in enumerate(xy):
+        grid.setdefault((int(x // cell), int(y // cell)), []).append(i)
+    parent = list(range(len(xy)))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    for (gx, gy), members in grid.items():
+        near = [j for dx in (-1, 0, 1) for dy in (-1, 0, 1) for j in grid.get((gx + dx, gy + dy), [])]
+        for i in members:
+            for j in near:
+                if j > i and math.hypot(xy[i][0] - xy[j][0], xy[i][1] - xy[j][1]) <= cell:
+                    parent[find(j)] = find(i)
+    places: dict = {}
+    for i in range(len(xy)):
+        places.setdefault(find(i), []).append(xy[i])
+    groups = list(places.values())
+    if len(xy) >= 10:     # a lone fix far from every other one: a GPS jump
+        def far(g):
+            return len(g) == 1 and all(math.hypot(g[0][0] - p[0], g[0][1] - p[1]) > 1000
+                                       for h in groups if h is not g for p in h)
+        groups = [g for g in groups if not far(g)] or groups
+    rings, used = [], []
+    for g in groups:
+        if len(g) >= 10:  # within a place: drop fixes beyond 1.5 x its 90th percentile distance
+            mx, my = sum(p[0] for p in g) / len(g), sum(p[1] for p in g) / len(g)
+            d = sorted(math.hypot(p[0] - mx, p[1] - my) for p in g)
+            cutoff = max(d[int(0.9 * (len(d) - 1))] * 1.5, 50.0)
+            g = [p for p in g if math.hypot(p[0] - mx, p[1] - my) <= cutoff]
+        used += g
+        hull = convex_hull(g)
+        ring = convex_hull([(x + pad_m * math.cos(t), y + pad_m * math.sin(t))
+                            for x, y in hull for t in (i * math.pi / 4 for i in range(8))])
+        rings.append([(clat + y / ky, clon + x / kx) for x, y in ring])
+    reach = max(math.hypot(x, y) for x, y in used)
+    return rings, reach, len(used), len(rings)
 
 
-def area_clear_of_zones(poly, zones) -> bool:
-    """False if a coverage area overlaps a `not near=` zone (it could span across home even
+def heard_over_text(reach: float, n_fix: int, n_places: int, ref: str) -> str:
+    fixes = f"{n_fix:,} GPS fix{'es' if n_fix != 1 else ''}"
+    if n_places > 1:
+        avg = ", which is their weighted average" if ref == "the dot" else ""
+        return (f"{n_places} separate places, up to {reach:,.0f} m from {ref}{avg} "
+                f"({fixes}; shaded areas)")
+    return f"up to {reach:,.0f} m from {ref} ({fixes}; shaded area)"
+
+
+def area_clear_of_zones(rings, zones) -> bool:
+    """False if any coverage area overlaps a `not near=` zone (it could span across home even
     though the fixes there were dropped)."""
     for kind, zl, zo, r in zones or []:
         if kind != "out":
             continue
-        if any(metres(la, lo, zl, zo) <= r for la, lo in poly):
-            return False
-        inside = False   # ray casting: is the zone's centre inside the polygon?
-        for (y1, x1), (y2, x2) in zip(poly, poly[1:] + poly[:1]):
-            if (y1 > zl) != (y2 > zl) and zo < (x2 - x1) * (zl - y1) / (y2 - y1) + x1:
-                inside = not inside
-        if inside:
-            return False
+        for poly in rings:
+            if any(metres(la, lo, zl, zo) <= r for la, lo in poly):
+                return False
+            inside = False   # ray casting: is the zone's centre inside the polygon?
+            for (y1, x1), (y2, x2) in zip(poly, poly[1:] + poly[:1]):
+                if (y1 > zl) != (y2 > zl) and zo < (x2 - x1) * (zl - y1) / (y2 - y1) + x1:
+                    inside = not inside
+            if inside:
+                return False
     return True
 
 
 def load_fixes(con, where: str, limit: int, zones) -> dict:
-    """GPS fixes of the networks a map shows: {(type, mac): [(lat, lon), ...]}, using the
-    same accuracy limit as `build`, without fixes inside `not near=` zones."""
+    """GPS fixes of the networks a map shows: {(type, mac): [(lat, lon, rssi, unix time), ...]},
+    one per ~1 m spot (strongest signal, latest time), using the same accuracy limit as
+    `build`, without fixes inside `not near=` zones."""
     max_acc = build_settings(con)["max_accuracy"]
     rows = con.execute(f"""
-        SELECT DISTINCT s.type, s.mac, round(s.lat, 5), round(s.lon, 5)
+        SELECT s.type, s.mac, round(s.lat, 5) AS la, round(s.lon, 5) AS lo,
+               max(s.rssi), CAST(max(epoch(s.seen_at)) AS BIGINT)
         FROM sightings s
         JOIN (SELECT type, mac FROM networks WHERE est_lat IS NOT NULL AND {where}
               ORDER BY last_seen DESC NULLS LAST LIMIT {int(limit)}) n USING (type, mac)
         WHERE s.lat IS NOT NULL AND s.lon IS NOT NULL AND NOT (s.lat = 0 AND s.lon = 0)
-          AND (s.acc_m IS NULL OR s.acc_m <= {float(max_acc)})""").fetchall()
+          AND (s.acc_m IS NULL OR s.acc_m <= {float(max_acc)})
+        GROUP BY ALL""").fetchall()
     out: dict = {}
-    for typ, mac, la, lo in rows:
+    for typ, mac, la, lo, rssi, t in rows:
         if zone_ok(zones, la, lo):
-            out.setdefault((typ, mac), []).append((la, lo))
+            out.setdefault((typ, mac), []).append((la, lo, rssi, t))
     return out
 
 
@@ -2651,6 +2701,14 @@ class MapData:
         self.popups: list[str] = []
         self._popup_ix: dict[str, int] = {}
         self.layers: list[dict] = []
+        self.hits: dict[str, list] = {}     # map item id -> flat [lat, lon, rssi, time, ...]
+
+    def add_hits(self, wd_id: str, fixes) -> None:
+        flat = []
+        for la, lo, rssi, t in fixes:
+            flat += [la, lo, rssi, t]
+        if flat:
+            self.hits[wd_id] = flat
 
     def popup(self, body: str) -> int:
         """Store a popup once; a bubble's dot, circle and area share one."""
@@ -2667,7 +2725,7 @@ class MapData:
 
     def json(self) -> str:
         # ensure_ascii and "<\/" keep the data from ever closing the <script> it sits in
-        return json.dumps({"popups": self.popups, "layers": self.layers},
+        return json.dumps({"popups": self.popups, "layers": self.layers, "hits": self.hits},
                           ensure_ascii=True, separators=(",", ":")).replace("</", "<\\/")
 
 
@@ -2677,8 +2735,8 @@ def ll(la: float, lo: float) -> list[float]:
 
 def add_coverage_shape(lay: dict, poly, popup_ix: int, wd_id: str) -> None:
     """The area a network was heard over: light fill, dashed outline, drawn behind its dot."""
-    lay["s"].append({"t": "cov", "id": wd_id, "p": popup_ix,
-                     "ll": [[round(a, 5), round(b, 5)] for a, b in poly]})   # ~1 m is plenty
+    lay["s"].append({"t": "cov", "id": wd_id, "p": popup_ix,     # one ring per place; ~1 m is plenty
+                     "ll": [[[round(a, 5), round(b, 5)] for a, b in ring] for ring in poly]})
 
 
 def add_ssid_bubble(data: MapData, lay: dict, g: list[dict], fixes: dict | None = None,
@@ -2688,11 +2746,11 @@ def add_ssid_bubble(data: MapData, lay: dict, g: list[dict], fixes: dict | None 
     lat = sum(r["est_lat"] for r in g) / len(g)
     lon = sum(r["est_lon"] for r in g) / len(g)
     radius = max(metres(lat, lon, r["est_lat"], r["est_lon"]) for r in g) + 30
-    poly, reach, n_fix = None, 0.0, 0
+    poly, reach, n_fix, n_places = None, 0.0, 0, 0
     if fixes is not None:
         pts = [pt for r in g for pt in fixes.get((r["type"], r["mac"]), [])]
         if pts:
-            poly, reach, n_fix = coverage_area(pts, (lat, lon))
+            poly, reach, n_fix, n_places = coverage_area(pts, (lat, lon))
             if not area_clear_of_zones(poly, zones):
                 poly = None
 
@@ -2714,8 +2772,7 @@ def add_ssid_bubble(data: MapData, lay: dict, g: list[dict], fixes: dict | None 
         ("SSID", tally((r["ssid"] or "(hidden)" for r in g), top=6)),
         ("Networks", f"{len(g)} BSSIDs from about {n_aps} access point{'s' if n_aps != 1 else ''}, "
                      f"within {radius:,.0f} m"),
-        ("Heard over", f"up to {reach:,.0f} m from the middle ({n_fix:,} GPS "
-                       f"fix{'es' if n_fix != 1 else ''}; shaded area)" if poly else None),
+        ("Heard over", heard_over_text(reach, n_fix, n_places, "the middle") if poly else None),
         ("Security", tally(r["security"] for r in g)),
         ("Maker", tally(r["vendor"] for r in g)),
         ("Bands", tally(r["band"] for r in g)),
@@ -2728,6 +2785,8 @@ def add_ssid_bubble(data: MapData, lay: dict, g: list[dict], fixes: dict | None 
         ("MACs", ", ".join(macs[:12]) + (f" +{len(macs) - 12} more" if len(macs) > 12 else "")),
     ]
     pix = data.popup(popup_html(fields))
+    if fixes is not None:
+        data.add_hits(wd_id, [f for r in g for f in fixes.get((r["type"], r["mac"]), [])])
     if poly:
         add_coverage_shape(lay, poly, pix, wd_id)
     lay["s"].append({"t": "bub", "id": wd_id, "p": pix, "c": ll(lat, lon), "r": round(radius, 1),
@@ -2749,15 +2808,24 @@ window.addEventListener("load", function () {
       return {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c];
     });
   }
+  function size(s) {                // rough area, to draw big shapes first and small ones on top
+    if (s.t === "bub") return s.r * s.r * 3.14;
+    return s.ll.reduce(function (sum, ring) {   // one ring per place
+      var la = ring.map(function (p) { return p[0]; }), lo = ring.map(function (p) { return p[1]; });
+      return sum + (Math.max.apply(null, la) - Math.min.apply(null, la)) *
+                   (Math.max.apply(null, lo) - Math.min.apply(null, lo)) * 1.2e10;
+    }, 0);
+  }
   D.layers.forEach(function (lay) {
     var fg = window[lay.fg], cl = window[lay.cl], c = lay.c;
+    lay.s.forEach(function (s) { s.z = size(s); });
+    lay.s.sort(function (a, b) { return b.z - a.z; });
     lay.s.forEach(function (s) {
       var o = s.t === "cov"
         ? {color: c, weight: 1.5, dashArray: "5 4", fill: true, fillColor: c, fillOpacity: 0.08}
         : {color: c, weight: 2, fill: true, fillColor: c, fillOpacity: 0.2, radius: s.r};
-      o.wdId = s.id; o.wdRole = s.t;
+      o.wdId = s.id; o.wdRole = s.t; o.wdPopup = s.p; o.wdSize = s.z;
       var l = s.t === "cov" ? L.polygon(s.ll, o) : L.circle(s.c, o);
-      l.bindPopup(P[s.p], {maxWidth: 340});
       if (s.tip) l.bindTooltip(esc(s.tip));
       fg.addLayer(l);
     });
@@ -2773,6 +2841,8 @@ window.addEventListener("load", function () {
     });
     cl.addLayers(clustered);          // one bulk add: far faster than adding one by one
   });
+  window.wdPopups = P;
+  window.wdHits = D.hits || {};
 });
 """
 
@@ -2789,6 +2859,18 @@ MAP_UI_CSS = """<style>
 .wd-panel .nm{flex:1 1 auto;min-width:45%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .wd-panel .mt{flex:0 1 auto;color:#666;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .wd-panel .clear{float:right;cursor:pointer;color:#33c}
+.wd-panel .hits{color:#444;margin:2px 0}
+.wd-focus .marker-cluster{opacity:.15 !important}
+.wd-panel .bar{display:inline-block;width:60px;height:8px;border-radius:2px;vertical-align:middle;
+  background:linear-gradient(90deg,hsl(120,85%,42%),hsl(60,85%,42%),hsl(0,85%,42%))}
+.wd-pick{font:12px/1.35 system-ui,sans-serif;width:300px}
+.wd-pick .hd{color:#555;margin-bottom:3px}
+.wd-pick ol{list-style:none;margin:0;padding:0;max-height:240px;overflow:auto}
+.wd-pick li{display:flex;gap:6px;align-items:baseline;padding:2px 3px;cursor:pointer;border-radius:3px}
+.wd-pick li:hover{background:#eef}
+.wd-pick .sw{width:9px;height:9px;border-radius:2px;flex:none;align-self:center}
+.wd-pick .nm{flex:1 1 auto;min-width:45%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wd-pick .mt{flex:0 1 auto;color:#666;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 </style>"""
 
 MAP_UI_JS = r"""
@@ -2806,12 +2888,20 @@ window.addEventListener("load", function () {   // after folium has built the ma
       var it = items[o.wdId] || (items[o.wdId] = {id: o.wdId, layers: [], dot: null});
       layer._wdOrig = {opacity: o.opacity, fillOpacity: o.fillOpacity};
       it.layers.push(layer);
+      if (o.wdRole === "cov" || o.wdRole === "bub") {
+        it.shapes = (it.shapes || []).concat([layer]);
+        it.size = Math.min(it.size || Infinity, o.wdSize || Infinity);
+      }
       if (o.wdRole === "dot") {
         it.dot = layer; it.top = top; it.cluster = cluster;
         it.label = o.wdLabel || ""; it.kind = o.wdKind || ""; it.rssi = o.wdRssi;
         it.n = o.wdN || 1; it.color = o.fillColor;
       }
-      layer.on("click", function (e) { select(o.wdId); L.DomEvent.stopPropagation(e); });
+      layer.on("click", function (e) {
+        L.DomEvent.stopPropagation(e);
+        if (o.wdRole === "dot") select(o.wdId);       // a dot is precise: its popup opens as usual
+        else pick(e.latlng, o.wdId);                  // areas overlap: offer every network here
+      });
     }
     if (layer.getLayers) {
       var isCluster = !!layer.zoomToShowLayer;
@@ -2845,10 +2935,101 @@ window.addEventListener("load", function () {   // after folium has built the ma
                          fillOpacity: o.fillOpacity * 0.12});
     });
   }
+  // Every place the selected network was heard: small dots coloured by signal strength.
+  map.createPane("wdHits").style.zIndex = 640;      // above markers and cluster icons
+  var hitRenderer = L.canvas({pane: "wdHits"});
+  var hitLayer = L.layerGroup().addTo(map);
+  function hitColor(rssi) {          // -45 dBm or stronger: green ... -95 or weaker: red
+    if (rssi == null) return "#888";
+    var f = Math.max(0, Math.min(1, (rssi + 95) / 50));
+    return "hsl(" + Math.round(f * 120) + ", 85%, 42%)";
+  }
+  function showHits(id) {
+    hitLayer.clearLayers();
+    var h = id && window.wdHits[id];
+    if (!h) return 0;
+    for (var i = 0; i < h.length; i += 4) {
+      var when = h[i + 3] ? new Date(h[i + 3] * 1000).toISOString().slice(0, 16).replace("T", " ") + " UTC" : "";
+      L.circleMarker([h[i], h[i + 1]], {renderer: hitRenderer, pane: "wdHits",
+                     radius: 3.5, weight: 1, color: "#222", opacity: 0.7,
+                     fill: true, fillColor: hitColor(h[i + 2]), fillOpacity: 0.95, interactive: true})
+        .bindTooltip((h[i + 2] == null ? "" : h[i + 2] + " dBm") + (when ? " · " + when : ""))
+        .addTo(hitLayer);
+    }
+    return h.length / 4;
+  }
   function select(id) {
     selected = id;
     for (var k in items) style(items[k], id === null ? null : k === id);
+    map.getContainer().classList.toggle("wd-focus", id !== null);   // fades cluster icons
+    showHits(id);
     render();
+  }
+  function focus(ids) {             // highlight several (the chooser's candidates) at once
+    showHits(ids.length === 1 ? ids[0] : null);
+    map.getContainer().classList.add("wd-focus");
+    var set = {};
+    ids.forEach(function (i) { set[i] = true; });
+    for (var k in items) style(items[k], !!set[k]);
+  }
+
+  // Which networks cover a point: inside a coverage area or bubble, or right on a dot.
+  function inRing(pts, ll) {
+    var x = ll.lng, y = ll.lat, hit = false;
+    for (var i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+      var a = pts[i], b = pts[j];
+      if ((a.lat > y) !== (b.lat > y) && x < (b.lng - a.lng) * (y - a.lat) / (b.lat - a.lat) + a.lng) hit = !hit;
+    }
+    return hit;
+  }
+  function inside(poly, ll) {        // a polygon, or several (one per place)
+    var r = poly.getLatLngs();
+    var rings = L.LineUtil.isFlat(r) ? [r] : (L.LineUtil.isFlat(r[0]) ? r : r.map(function (p) { return p[0]; }));
+    return rings.some(function (ring) { return inRing(ring, ll); });
+  }
+  function networksAt(ll) {
+    var out = [], p = map.latLngToContainerPoint(ll);
+    for (var k in items) {
+      var it = items[k];
+      if (it.top && !map.hasLayer(it.top)) continue;            // layer switched off
+      var hit = (it.shapes || []).some(function (l) {
+        return l.options.wdRole === "bub" ? map.distance(l.getLatLng(), ll) <= l.getRadius() : inside(l, ll);
+      });
+      if (!hit && it.dot && it.dot._map) hit = map.latLngToContainerPoint(it.dot.getLatLng()).distanceTo(p) <= 8;
+      if (hit) out.push(it);
+    }
+    return out.sort(function (a, b) { return (a.size || 0) - (b.size || 0); });   // smallest first
+  }
+  function showPopupFor(it, ll) {
+    select(it.id);
+    var shape = (it.shapes || [])[0], ix = shape ? shape.options.wdPopup : null;
+    var html = ix != null ? window.wdPopups[ix] : it.dot && it.dot.getPopup() && it.dot.getPopup().getContent();
+    if (html) L.popup({maxWidth: 340}).setLatLng(ll).setContent(html).openOn(map);
+  }
+  function pick(ll, clickedId) {
+    var cands = networksAt(ll);
+    if (cands.length <= 1) { showPopupFor(items[clickedId], ll); return; }
+    var ids = cands.map(function (c) { return c.id; });
+    var div = L.DomUtil.create("div", "wd-pick");
+    var h = L.DomUtil.create("div", "hd", div);
+    h.textContent = cands.length + " networks here: pick one";
+    var ol = L.DomUtil.create("ol", "", div);
+    cands.slice(0, 40).forEach(function (it) {
+      var li = L.DomUtil.create("li", "", ol);
+      var sw = L.DomUtil.create("span", "sw", li); sw.style.background = it.color || "#888";
+      var nm = L.DomUtil.create("span", "nm", li); nm.textContent = it.label; nm.title = it.label;
+      var mt = L.DomUtil.create("span", "mt", li);
+      mt.textContent = [it.kind, it.rssi == null ? "" : it.rssi + " dBm",
+                        it.n > 1 ? it.n + " BSSIDs" : ""].filter(Boolean).join(" · ");
+      li.addEventListener("mouseenter", function () { focus([it.id]); });
+      li.addEventListener("mouseleave", function () { focus(ids); });
+      li.addEventListener("click", function (e) { L.DomEvent.stop(e); showPopupFor(it, ll); });
+    });
+    if (cands.length > 40) L.DomUtil.create("div", "hd", div).textContent = "+" + (cands.length - 40) + " more";
+    selected = null;
+    focus(ids);
+    render();
+    L.popup({maxWidth: 360, className: "wd-pick-popup"}).setLatLng(ll).setContent(div).openOn(map);
   }
   map.on("click", function (e) {
     // the list redraws on selection, so a click from it can arrive from a removed element
@@ -2856,7 +3037,10 @@ window.addEventListener("load", function () {   // after folium has built the ma
     if (t && (!t.isConnected || box.contains(t))) return;
     if (selected) select(null);
   });
-  document.addEventListener("keydown", function (e) { if (e.key === "Escape" && selected) select(null); });
+  document.addEventListener("keydown", function (e) { if (e.key === "Escape") { map.closePopup(); select(null); } });
+  map.on("popupclose", function (e) {
+    if (e.popup.options.className === "wd-pick-popup" && selected === null) select(null);
+  });
 
   function openItem(it) {
     select(it.id);
@@ -2878,6 +3062,16 @@ window.addEventListener("load", function () {   // after folium has built the ma
       var c = L.DomUtil.create("span", "clear", box.firstChild);
       c.textContent = "show all";
       c.addEventListener("click", function (e) { L.DomEvent.stop(e); select(null); });
+      var nh = window.wdHits[selected] ? window.wdHits[selected].length / 4 : 0;
+      var hk = L.DomUtil.create("div", "hits", box);
+      if (nh) {
+        hk.appendChild(document.createTextNode(nh + (nh === 1 ? " hit" : " hits") + "; signal: "));
+        var bar = L.DomUtil.create("span", "bar", hk);
+        bar.title = "strong (green) to weak (red)";
+        hk.appendChild(document.createTextNode(" strong → weak"));
+      } else {
+        hk.textContent = "Individual hits are drawn on coverage maps (--coverage, or M in the TUI).";
+      }
     }
     if (map.getZoom() < LIST_ZOOM) {
       head.appendChild(document.createTextNode(rows.length + " networks in view. Zoom in to list them; click one to highlight it."));
@@ -2906,7 +3100,8 @@ window.addEventListener("load", function () {   // after folium has built the ma
   }
   map.on("moveend zoomend overlayadd overlayremove", render);
   render();
-  window.wdUI = {select: select, items: items, selected: function () { return selected; }};
+  window.wdUI = {select: select, items: items, selected: function () { return selected; },
+                  networksAt: networksAt, pick: pick, hitCount: function () { return hitLayer.getLayers().length; }};
 });
 """
 
@@ -3011,14 +3206,15 @@ def write_map(con, where: str, output: str, args):
             ]
             poly = None
             if fixes is not None and fixes.get((r["type"], r["mac"])):
-                poly, reach, n_fix = coverage_area(fixes[(r["type"], r["mac"])],
-                                                   (r["est_lat"], r["est_lon"]))
+                poly, reach, n_fix, n_places = coverage_area(fixes[(r["type"], r["mac"])],
+                                                             (r["est_lat"], r["est_lon"]))
                 if not area_clear_of_zones(poly, zones):
                     poly = None
             if poly:
-                fields.append(("Heard over", f"up to {reach:,.0f} m from the dot ({n_fix:,} GPS "
-                                             f"fix{'es' if n_fix != 1 else ''}; shaded area)"))
+                fields.append(("Heard over", heard_over_text(reach, n_fix, n_places, "the dot")))
             pix = data.popup(popup_html(fields))
+            if fixes is not None:
+                data.add_hits(wd_id, fixes.get((r["type"], r["mac"]), []))
             if poly:
                 add_coverage_shape(lay, poly, pix, wd_id)
             lay["d"].append(ll(r["est_lat"], r["est_lon"]) +

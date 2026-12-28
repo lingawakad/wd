@@ -94,6 +94,7 @@ python wd.py map sec=open,wep band=2.4 --serve       # weak or no encryption on 
 python wd.py report ble rssi=-65.. days=2..          # close Bluetooth devices seen on 2+ days
 python wd.py map first=7d.. --serve                  # new in the last week
 python wd.py report vendor~espressif not random
+python wd.py map type=wifi not hidden --serve        # named Wi-Fi only: no hidden networks
 python wd.py fields                                  # the full list
 ```
 
@@ -102,7 +103,7 @@ python wd.py fields                                  # the full list
 | `field=value` | Exact match, case-insensitive. `field=a,b,c` matches any of them. |
 | `field~text` | Contains the text. |
 | `field=lo..hi` | Range, for numbers and dates. Either end can be left off: `rssi=-65..`, `first=..2026-11-30`. |
-| `not WORD` | Negates the next word. `!WORD` also works, except in bash, where `!` triggers history expansion. |
+| `not WORD` | Negates the next word, e.g. `not hidden` or `not near=home,300`. `!WORD` also works (`!hidden`), except in bash, where `!` triggers history expansion. |
 | `@name` | A saved filter. |
 
 #### Fields
@@ -131,7 +132,7 @@ python wd.py fields                                  # the full list
 | `drives` | number of drives it was on (an OUI SPY session, or a day for other logs) | `drives=3..` |
 | `spread` | km between the farthest places it was seen | `spread=2..` |
 
-Flags, used on their own as a single word: `wifi`, `ble`, `wps`, `tkip` (TKIP only), `hidden` (Wi-Fi with no SSID), `random` (random address: the locally-administered bit for Wi-Fi, OUI SPY's random-address flag for Bluetooth), `tagged` (any signature match) and `located` (has a location estimate). These come from `build`'s history checks (see [Checks](#checks-whats-new-followers-evil-twins-watchlist)):
+Flags, used on their own as a single word: `wifi`, `ble`, `wps`, `tkip` (TKIP only), `hidden` (Wi-Fi with no SSID; `not hidden` still keeps Bluetooth devices, nameless ones included, so add `type=wifi` for named Wi-Fi only), `random` (random address: the locally-administered bit for Wi-Fi, OUI SPY's random-address flag for Bluetooth), `tagged` (any signature match) and `located` (has a location estimate). These come from `build`'s history checks (see [Checks](#checks-whats-new-followers-evil-twins-watchlist)):
 
 - `new`: first seen on the latest drive.
 - `follower`: on 3+ drives over 2+ days, 1+ km apart, and not one of yours.
@@ -228,9 +229,11 @@ The popup shows the SSIDs (hidden ones as `(hidden)`), how many BSSIDs and rough
 Every map is interactive beyond the usual popups:
 
 - **Click a network** (its dot, bubble or shaded area) to highlight it and fade everything else. Click empty map, press Esc, or use "show all" to bring the rest back.
+- **On coverage maps, the selected network's individual hits** are drawn on top: one small dot per spot it was heard, coloured by signal strength (green strong, red weak), with the signal and time in its tooltip. Repeat hits at the same spot are merged, keeping the strongest signal and latest time.
+- **Where areas or bubbles overlap,** a click lists every network covering that spot, smallest area first, since those are the ones that get buried. Hover a name to highlight just that network; click it to select it and see its details. Smaller areas are also drawn on top of bigger ones.
 - **The panel at the bottom left** counts the networks in view. Zoomed in to street level, it lists them, strongest signal first, with security, best RSSI and the number of BSSIDs for bubbles. Click a name to highlight it and open its popup; the list leaves out layers you've switched off.
 
-`--coverage` also shades the area each network was heard over, behind its dot. The dot stays at the estimated position (signal-weighted from the strongest sightings). The shaded, dashed area is the outline of every GPS fix that heard the network, padded by 20 m, with GPS jumps far beyond the rest dropped. The popup gives its reach ("heard up to 180 m from the dot") and the number of fixes. Together with `--group-ssid`, a bubble's area covers all its access points, so a mesh or campus network shows its whole footprint.
+`--coverage` also shades the area each network was heard over, behind its dot. The dot stays at the estimated position (signal-weighted from the strongest sightings). The shaded, dashed area outlines the GPS fixes that heard the network, padded by 20 m. Fixes more than 300 m from any other make a separate area, so a tag seen on three drives shows three areas rather than one sliver joining them; its dot is then an average of those places. With 10 or more fixes, a lone fix over a kilometre from all the others is dropped as a GPS jump. The popup gives its reach ("heard up to 180 m from the dot") and the number of fixes. Together with `--group-ssid`, a bubble's area covers all its access points, so a mesh or campus network shows its whole footprint.
 
 ```
 python wd.py map ssid~"Cafe Guest" --coverage --serve       # one network's reach
