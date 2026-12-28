@@ -1,0 +1,336 @@
+# wd.py: local wardriving analysis
+
+`wd.py` loads WiGLE-format CSVs and OUI SPY Recon JSON exports into a DuckDB file, rolls them up into one row per device, and gives you reports, maps and exports. It reads logs from the WiGLE Android app and from ESP32 firmwares that write the same format (`WigleWifi-1.4` and `1.6` headers, plain `.csv` or `.csv.gz`).
+
+> **Use it legally and responsibly.** This project is for passive collection and analysis of radio signals that devices broadcast publicly: Wi-Fi beacons, Bluetooth advertisements and inquiry responses, sensor and aircraft transmissions. It doesn't connect to, transmit to, deauthenticate or attack anything, and nothing here should be modified to do so. The laws on receiving, logging and publishing radio data differ by country and state, and some places restrict recording, decoding or sharing certain signals. You are responsible for following the laws where you use it. Be careful with what you share: maps and exports can reveal where people live and the devices they carry. Leave out the area around your home with `not near=home,300` (see [Filter words](#filter-words)) before publishing anything. Provided as is, with no warranty; see [LICENSE](LICENSE).
+
+## Setup
+
+```bash
+python3 -m venv ~/.venvs/wd && . ~/.venvs/wd/bin/activate
+pip install -r requirements.txt        # duckdb, folium
+```
+
+## Workflow
+
+```bash
+python wd.py ingest ~/wardrive/          # files or folders; already-imported files are skipped (by SHA-256)
+python wd.py ingest ~/Downloads/OUI-SPY_wardrives_*.json   # OUI SPY Recon: Past wardrives > Export everything > JSON
+python wd.py lookups                     # once: OUI vendors + Bluetooth SIG company IDs (needs internet)
+python wd.py build                       # rebuild networks; ingest, forget, lookups, update-lists and
+                                         # signatures do this automatically (--no-build to skip); its
+                                         # --max-accuracy and --rssi-window settings are remembered
+python wd.py report                      # text summary
+python wd.py map -o map.html --heatmap   # interactive map, one layer per security type
+python wd.py export -o networks.geojson  # or .csv / .parquet for QGIS, Kepler.gl, pandas
+python wd.py sql "SELECT ..."            # ad-hoc queries
+```
+
+### Map basemap
+
+Opened straight from disk (`file://`), the map usually shows grey "access blocked" squares instead of the OpenStreetMap basemap. OSM's tile servers refuse requests that don't send a Referer, and pages opened from disk don't send one. You can fix this in one of three ways:
+
+- `python wd.py map -o map.html --serve` serves the map on `http://127.0.0.1:8765` and opens it in your browser, so the tiles load.
+- `--tiles none` draws your points with no basemap, which needs no network access.
+- `--tiles 'http://localhost:8080/{z}/{x}/{y}.png' --attr '© OpenStreetMap contributors'` points the map at any tile server, including one you host yourself (for example tileserver-gl with an extract of your area, for fully offline maps).
+
+### Terminal UI
+
+```bash
+pip install textual          # once
+python wd.py tui             # keep wd_tui.py next to wd.py
+```
+
+The filter box at the top takes the same filter words as the CLI, including saved `@names`. Press Enter to apply them; a mistake shows in red and the previous filter stays in place. The tabs follow the filter:
+
+| Tab | What's in it |
+|---|---|
+| **1 Devices** | The matching devices, the first 2,000 by default. Click a column header to sort, and click again to reverse. The pane on the right shows the selected device: all its fields, its sightings per wardrive, advertised services, and *why it's tagged* (the exact signature rules that matched it). |
+| **2 Summary** | Device counts, Wi-Fi security, bands, top makers, signature tags and Bluetooth classes for the current filter. |
+| **3 Wardrives** | Every OUI SPY wardrive. Press Enter on one to filter to it. |
+| **4 Rayhunter** | All Rayhunter alerts, Low and above. The filter words don't apply here. |
+
+It starts in the Catppuccin Macchiato theme. `--theme` picks any other Textual theme (`catppuccin-mocha`, `nord`, `gruvbox`, `tokyo-night`...), and so does `:theme NAME` while it's running.
+
+Keys are vim-style:
+
+| Key | Does |
+|---|---|
+| `j` `k` / `h` `l` | Down / up a row; scroll left / right |
+| `gg` / `G` | First / last row (or top / bottom of a text page) |
+| `Ctrl-d` `Ctrl-u` / `Ctrl-f` `Ctrl-b` | Half page / full page down and up |
+| `J` `K` | Scroll the device detail pane |
+| `gt` `gT`, `H` `L`, or `1` to `4` | Next tab / previous tab / a specific tab |
+| `/` | Edit the filter. The cursor goes to the end, so you can add words. Enter applies; Esc drops the edit and goes back, like vim's command line. |
+| `:` | Command line: `:q`, `:map` (`:map group [M]` merges same-SSID networks into bubbles), `:w FILE` (export), `:save NAME`, `:filter WORDS`, `:build`, `:help`, `:theme NAME` |
+| `m` / `e` / `s` | Map / export / save the current filter |
+| `@` | Pick a saved filter or place (`j` `k` to move, Enter to add) |
+| `b` | Rebuild, after an `ingest` in another terminal |
+| `F1` | The filter-word reference (`j` `k` `gg` `G` scroll, `q` or Esc closes) |
+| `q` | Quit |
+
+`m` writes `wd-map.html` and opens it in your browser through a small local web server, so the OpenStreetMap tiles load. Routes, Rayhunter alerts and `not near=` all apply, as in the CLI.
+
+### Filter words
+
+`report`, `map` and `export` accept short filter words. All of them must match:
+
+```bash
+python wd.py report tag~flock                        # anything tagged Flock
+python wd.py map sec=open,wep band=2.4 --serve       # weak or no encryption on 2.4 GHz
+python wd.py report ble rssi=-65.. days=2..          # close Bluetooth devices seen on 2+ days
+python wd.py map first=7d.. --serve                  # new in the last week
+python wd.py report vendor~espressif not random
+python wd.py fields                                  # the full list
+```
+
+| Form | Meaning |
+|---|---|
+| `field=value` | Exact match, case-insensitive. `field=a,b,c` matches any of them. |
+| `field~text` | Contains the text. |
+| `field=lo..hi` | Range, for numbers and dates. Either end can be left off: `rssi=-65..`, `first=..2026-11-30`. |
+| `not WORD` | Negates the next word. `!WORD` also works, except in bash, where `!` triggers history expansion. |
+| `@name` | A saved filter. |
+
+#### Fields
+
+| Field | What it matches | Examples |
+|---|---|---|
+| `type` | `wifi`, `ble` or `bt` (Bluetooth Classic) | `type=ble` (or just the flag `ble`) |
+| `ssid` (`name`) | Wi-Fi SSID or Bluetooth device name | `ssid~guest`, `name=Tile`, `'ssid~coffee shop'` |
+| `sec` | Wi-Fi security: `open wep wpa wpa2 wpa3 transition owe ent unknown` | `sec=open,wep`, `sec=wpa3,transition` |
+| `band` | `2.4`, `5` or `6` | `band=6`, `band=5,6` |
+| `ch` | channel | `ch=1,6,11`, `ch=36..48` |
+| `vendor` (`maker`) | OUI vendor, or Bluetooth company | `vendor~ubiquiti`, `maker~apple` |
+| `class` | Bluetooth device class (BLE appearance, or Classic Class of Device) | `class~watch`, `class~hid`, `class~audio` |
+| `rssi` | strongest signal in dBm: around -40 is very close, -90 is barely heard | `rssi=-60..` (strong), `rssi=..-85` (weak) |
+| `seen` | number of sightings | `seen=10..` |
+| `days` | number of different days seen | `days=3..` |
+| `first` | date first seen | see "Dates" below |
+| `last` | date last seen | see "Dates" below |
+| `tag` | signature tag | `tag~flock`, `tag=axon` |
+| `session` | OUI SPY wardrive ID | `session=L34`, `session=L33,L34` |
+| `node` | board that heard it | `node=FB98EC` |
+| `mac` | address, or part of one | `mac~B4:1E:52` |
+| `cid` | Bluetooth company ID, decimal or hex | `cid=76`, `cid=0x004C` |
+| `svc` | advertised Bluetooth service UUID | `svc=fffa` (Remote ID), `svc=180d` |
+| `near` | within a distance of a point or saved place (default 500 m) | `near=51.50,-0.12,300`, `near=home,300` |
+
+Flags, used on their own as a single word: `wifi`, `ble`, `wps`, `tkip` (TKIP only), `hidden` (Wi-Fi with no SSID), `random` (random address: the locally-administered bit for Wi-Fi, OUI SPY's random-address flag for Bluetooth), `tagged` (any signature match) and `located` (has a location estimate).
+
+#### Dates
+
+`first` and `last` take a date, a range, or a relative date. `..` separates the start and end of a range, and either end can be left out. Both ends are included.
+
+| You want | Write |
+|---|---|
+| first seen on one day | `first=2026-12-09` |
+| first seen on any of several days | `first=2026-12-09,2026-12-11` |
+| first seen on or after a date | `first=2026-12-01..` |
+| last seen on or before a date | `last=..2026-11-30` |
+| seen between two dates | `last=2026-12-01..2026-12-07` |
+| new in the last 7 days | `first=7d..` |
+| not seen for a month (gone?) | `last=..1m` |
+| seen today, or since yesterday | `last=today`, `last=yesterday..` |
+| first seen in the last 2 weeks, still around this week | `first=2w.. last=1w..` |
+
+Relative dates count back from today: `d` days, `w` weeks, `m` months, `y` years. `today` and `yesterday` work too. Dates are in UTC, the same as the timestamps in the logs.
+
+Saved filters and places are stored in the database:
+
+```bash
+python wd.py save filter weak sec=open,wep,wpa       # later: wd.py map @weak not wps
+python wd.py save place home 51.5007,-0.1246        # later: near=home,300
+python wd.py export not near=home,300 -o share.geojson   # leave the area around home off a map you share
+python wd.py save list        # and: wd.py save rm NAME
+```
+
+`not near=...` also drops devices without a location estimate, so nothing from around that place can end up on a shared map.
+
+### Filters, and mapping what you're looking at
+
+`report`, `map` and `export` share the same filters: the filter words above, the older options (`--type`, `--security`, `--since`, `--ssid`, `--session`, `--tag`), and `--where` for any SQL condition on the `networks` table. With filters, every section of `report` covers only the matching devices. Add `--map FILE` (plus `--serve`, `--heatmap` or `--tiles` if wanted) to `report` or `sql` to map the same selection:
+
+```bash
+python wd.py report tag~flock --map flock.html --serve
+python wd.py report ble rssi=-65.. days=2.. --map close-ble.html
+python wd.py sql "SELECT mac, ssid, vendor FROM networks WHERE vendor ILIKE '%espressif%' AND type='WIFI'" --map esp.html
+```
+
+`sql --map` maps the devices in the query's result, which needs a `mac` column (and a `type` column, if you want to tell a Wi-Fi and a Bluetooth device with the same MAC apart).
+
+`--group-ssid` turns clusters of related Wi-Fi networks into one bubble instead of a dot per BSSID:
+
+- **One access point's networks.** APs give each radio and each extra network (a hidden backhaul, guest or IoT network) a neighbouring MAC, such as `…:50`, `…:51`, `…:54`. These merge when they're within 150 m of each other, hidden networks included.
+- **Networks with the same SSID within 300 m.** For example an office or campus network, or a mesh system along a street.
+
+The popup shows the SSIDs (hidden ones as `(hidden)`), how many BSSIDs and roughly how many access points the bubble covers, and sums up their security, makers, bands and sightings. `--group-ssid 100` makes groups tighter, `--group-ssid 1000` looser. A chain SSID such as `xfinitywifi` still gets one bubble per place, not one across town: each group stays within about twice the distance. It works on `map`, `report --map` and `sql --map`, and in the TUI as `:map group` or `:map group 500`. The same MAC is always a single dot anyway: `build` merges all of its sightings, from every drive, into one position.
+
+`--db other.duckdb` (placed before the subcommand) uses a different database. `map` and `export` accept `--type WIFI|BLE,BT`, `--security "Open,WEP"`, `--since 2026-11-01`, `--ssid '%guest%'` and `--session L34` (OUI SPY wardrive IDs, comma-separated).
+
+### OUI SPY Recon JSON
+
+The JSON export (`"format": "oui-spy-wardrive"`) is imported sighting by sighting, keeping which wardrive (`session`) and which board (`node`) heard each one, with `source = 'oui-spy'`. The app's exports are cumulative, so importing a newer one only adds sightings that aren't already in the database. Wardrive IDs, labels and start and end times go into the `wardrives` table, and `report` lists them. Wi-Fi security comes from the app's `sec` field. If a network has none, it shows as `Unknown` rather than being guessed as Open.
+
+The app also writes a WiGLE CSV per drive (`OUI-SPY_wardrive_*.wigle.csv`, model `OUI-SPY Mesh`). It has the same sightings but no wardrive IDs or routes, so `ingest` skips these files and asks for the JSON instead (`--oui-spy-csv` imports them anyway). Importing both would count every sighting twice. If CSVs got in, `python wd.py forget OUI-SPY_wardrive_` removes them.
+
+If `lookups` can't download the tables, pass local copies with `--oui-file` (a Wireshark `manuf` file, or IEEE `oui.csv`, `mam.csv` or `oui36.csv`) and `--bt-file` (the Bluetooth SIG's `company_identifiers.yaml`, or a CSV of `id,name`). Both options can be repeated to merge several files. Later files win when they define the same prefix or ID, and the longest matching prefix always wins over a shorter one.
+
+### Keeping lists up to date: `update-lists`
+
+One command fetches every list and loads it, replacing the previous copy of each:
+
+```bash
+python wd.py update-lists          # rebuilds afterwards
+```
+
+| Source | What it adds |
+|---|---|
+| Wireshark `manuf`, IEEE `oui.csv`, `mam.csv`, `oui36.csv` | Vendor names. IEEE's names take precedence, and the longest prefix wins. |
+| Bluetooth SIG `company_identifiers.yaml`, `service_uuids.yaml`, `member_uuids.yaml` | Company names, and names for advertised services in `report`. |
+| [nitekry/nite-oui-collection](https://github.com/nitekry/nite-oui-collection) | `groups/**/*.csv` (law enforcement, privacy invaders) and the *tested* Flock tables in `groups/flockers`. Entries marked removed, weak or false positive are dropped, and tentative ones are tagged "Flock Safety (unconfirmed)". The large untested WiGLE scrape in `flock.md` is deliberately skipped. |
+| [colonelpanichacks/flock-you](https://github.com/colonelpanichacks/flock-you) | The community Flock OUI list, plus the signatures extracted from Flock camera firmware: Flock's own OUI, `Flock-XXXXXX` and `Flock` SSIDs, the Penguin battery's BLE names and company ID, the Flock accessory GATT service and the Raven (ShotSpotter) service range. These are read from `api/flockyou_ble.py` with Python's `ast`, so its code is never run. The generic Qualcomm default MAC and the classic-Bluetooth name "Android" are left out because they would match unrelated devices. |
+| OUI SPY Recon app (latest GitHub release) | The app's 48-family signature library, read from inside the APK. A new APK (about 100 MB) is downloaded only when a new release comes out. Use `--skip-apk` to avoid that, or `--apk FILE` to use one you already have. |
+
+If a source fails or comes back empty (for example, if a repository renamed a file), its previous data is kept and the summary says so. `--only vendors,bluetooth,nite,flock-you,oui-spy` updates just some of them. Each list is stored under its own source name, so anything you added yourself with `signatures add` is left untouched.
+
+To run it weekly, add a crontab entry:
+
+```
+17 4 * * 1  cd ~/github/wd && python3 wd.py update-lists --skip-apk
+```
+
+### Drive routes
+
+OUI SPY exports include each wardrive's GPS route, one per node (the board, and `LOCAL` for the phone itself), split into segments. `ingest` stores them in the `tracks` table, replacing each wardrive's route with the newest export's. On maps, the routes of the wardrives that heard the mapped devices are drawn as grey lines in a "Drive routes" layer. Each wardrive uses the node with the most points, thinned to about one point per 15 m. `--no-routes` leaves them off.
+
+Routes obey the `near=` filters: with `not near=home,300`, no part of any route within 300 m of home is drawn, so a shared map doesn't show where the drives started. The `report` wardrive section adds the distance driven (`km`). It's measured along the route, so GPS wander while parked adds a little.
+
+### Rayhunter
+
+`ingest` also reads [Rayhunter](https://github.com/EFForg/rayhunter) recordings. You can give it the zip that the Rayhunter web UI downloads (or `/api/zip/NAME`), or the files inside it: `NAME.ndjson` (the analysis report) and `NAME-gps.ndjson` (location history, written when Rayhunter's GPS setting is on). The raw `.qmdl` capture inside the zip isn't read.
+
+```bash
+python wd.py ingest ~/Downloads/1765480000.zip     # or a folder of them
+python wd.py report
+python wd.py map --serve                           # Rayhunter alerts are their own layer
+```
+
+Each alert is placed on the map using, in order of preference:
+
+1. Rayhunter's own GPS file: the fixed location in *Fixed* mode, or the fix nearest in time in *API endpoint* mode.
+2. Your OUI SPY drive route, at the point nearest in time.
+
+An alert is only placed if the point is within 2 minutes of it, and `report` says how each alert was located. Rayhunter's timestamps come from the modem's clock. When the recording has a GPS file, that file also shows how far off the modem clock is, and alert times are corrected to real time. When it doesn't and the clock was wrong, which shows up as alerts that never get located, use `ingest --ray-offset SECONDS` (the seconds to add to the modem time) and run `build` again.
+
+On maps, alerts are larger circles with a black outline, coloured by level: yellow for Low, orange for Medium, red for High. The popup shows the analyzer, its message, the time, the recording and how the alert was located. `--ray-level medium` (or `high`, or `info`) changes the lowest level shown; the default is Low. `--no-ray` hides them. Alerts obey `near=` and `not near=` like everything else on a map, but the other filters don't apply to them. `report` adds a summary of recordings, alerts by analyzer, and the latest alerts.
+
+Re-importing a recording, for example a newer download of one still in progress, replaces it. `ingest --reimport` re-reads a file that's already been imported.
+
+### Bluetooth Classic logs
+
+`ingest` also reads Bluetooth Classic (BR/EDR) logs whose first line starts with `#wd-btclassic-1`. Phones' and the OUI SPY boards' BLE scans don't see Classic devices: car stereos, older headsets and speakers, OBD dongles, some printers. The logger that writes these, an ESP32 sketch, isn't published yet. The format is a CSV with the columns `ts_utc,mac,name,cod,rssi,scan,timed` under that first line.
+
+The logs have no GPS. `build` places each sighting on your OUI SPY route: the nearest route point in time, if one is within 60 seconds. Sightings outside a recorded route, or with no timestamp, stay unlocated.
+
+Classic devices show up as `type=bt`, with the name as `ssid` and the device class decoded from the Class of Device, e.g. `Audio/video: car audio` or `Phone: smartphone`. So `class~car`, `class~headset` and `type=bt class~audio` work as filters.
+
+### Bluetooth service UUIDs
+
+OUI SPY's JSON records the services each Bluetooth device advertises (its `svc` field). `ingest` stores them in `device_svc`, which lets the `SVC`, `UUID` and `SVCRANGE` signature rules match: Remote ID drones, Flipper variants, Meshtastic nodes, Raven sensors and the Flock accessory. `report` also lists the most common advertised services. For JSON files imported before this feature existed, run `python wd.py ingest --reimport <file>`. That reads the file again and adds only what's missing.
+
+### Signatures: tagging device families
+
+Vendor names say who made a radio. Signature lists say what a device *is*: an Axon body camera, a Flock camera, a Flipper Zero, a Tesla, a DJI drone. `signatures add` loads them, and every `build` tags matching devices:
+
+```bash
+# OUI SPY's built-in library (48 families), extracted from the app's APK
+unzip -p oui-spy-recon-*.apk assets/flutter_assets/assets/library.json > oui-spy-library.json
+python wd.py signatures add oui-spy-library.json --source oui-spy
+
+# Vendor,OUI CSVs such as github.com/nitekry/nite-oui-collection
+python wd.py signatures add nite-oui-collection/groups/privacy_invaders/*.csv --category "Privacy invaders"
+
+python wd.py signatures list
+python wd.py report                                 # adds a "signature matches" section
+python wd.py map -o axon.html --tag axon            # --tag works on map and export
+```
+
+Supported inputs are OUI SPY's `library.json`, CSVs with an `OUI` column (and a `Vendor` column for the family name), and generic CSVs with `rule,value,family[,category,descr]` columns. Re-adding a source replaces it, and `signatures clear [--source NAME]` removes lists.
+
+The rules that are matched against wardrive data are: `OUI` (MAC prefix of any device), `BEACON` (MAC prefix of Wi-Fi APs), `CID` (Bluetooth company ID), `NAME` (name contains), `PFX` (name starts with), `PAT` (name pattern, where `#` stands for any one character), `EXACT` (name equals), `REGEX` (name regular expression), and `SVC`, `UUID` and `SVCRANGE` (advertised Bluetooth services, which only OUI SPY JSON records). OUI SPY's `PROBE`, `MFR` and `META` rules need probe requests or raw manufacturer data, which none of the inputs record, so they're stored but not matched. Tags that differ only in capitalisation (`FLOCK SAFETY` and `Flock Safety`) are merged into one. `networks` gains `tags` and `tag_categories` columns.
+
+MAC-prefix rules only identify devices with a globally unique address. Bluetooth devices that use random addresses (most phones and trackers) can only be recognised by company ID or name.
+
+## What's in the database
+
+| table | contents |
+|---|---|
+| `files` | one row per imported log: path, hash, WiGLE format version, device model |
+| `sightings` | every raw row: mac, ssid, auth_mode, seen_at, channel, frequency, rssi, lat, lon, alt_m, acc_m, rcois, mfgr_id, type, plus session, node and source (`wigle` or `oui-spy`) |
+| `wardrives` | OUI SPY wardrive sessions: id, label, start_ts, end_ts, and the raw record |
+| `tracks` | OUI SPY drive routes: session, node, segment, seq, ts, lat, lon |
+| `ray_recordings`, `ray_alerts`, `ray_gps` | Rayhunter recordings, their alerts (with `real_ts`, location and `loc_source`), and their GPS fixes |
+| `networks` | built by `build`: one row per (type, mac), with derived columns below |
+| `oui`, `bt_company` | lookup tables |
+
+The derived columns in `networks` are:
+
+- `security`: parsed from Android's capability string. The possible values are Open, WEP, WPA (legacy), WPA2-Personal, WPA2/WPA3 transition, WPA3-Personal, OWE (Enhanced Open) and Enterprise.
+- `wps` and `tkip_only` flags.
+- `locally_administered`: bit 1 of the first octet is set. For APs this usually means a virtual BSSID, a phone hotspot or a mesh node.
+- `band`: taken from the frequency. If there's no frequency (WigleWifi-1.4 logs), it's guessed from the channel.
+- `vendor`: the longest OUI match (/36, /28, then /24).
+- `bt_company`: the advertised Bluetooth manufacturer ID, resolved to a name.
+- `est_lat` and `est_lon`: an RSSI-weighted centroid of the sightings within `--rssi-window` dB (default 15) of the strongest one. Weights are linear power, and fixes with GPS accuracy worse than `--max-accuracy` m (default 50) or at 0,0 are dropped.
+- `first_seen`, `last_seen`, `n_sightings`, `n_days`, `best_rssi`.
+- `sessions` and `nodes`: lists of the OUI SPY wardrives and boards that heard the device.
+- `random_addr`: whether the address is random. For Wi-Fi this is the locally administered bit. For Bluetooth it's OUI SPY's `rnd` flag, and it's empty for Bluetooth devices only seen in WiGLE CSVs.
+- `rnd`, `appearance`, `device_class`, `adv_flags`: OUI SPY's random-address flag, the advertised GAP appearance value and its category name, and the advertising flags byte. They're kept in `device_info` and refreshed from the newest export each time one is imported.
+
+## Caveats
+
+- **Location estimates** depend on how you drove. One pass down a street puts the AP on the road. Passes from several directions give much better estimates.
+- **6 GHz in 1.4 logs:** 6 GHz channel numbers overlap with 2.4 and 5 GHz, so without a `Frequency` column a 6 GHz AP can end up in the wrong band.
+- **BLE addresses:** the locally-administered test doesn't apply to Bluetooth. `random_addr` uses OUI SPY's own flag instead, which is only available for devices seen by OUI SPY. Rotating random addresses inflate device counts; `report` shows how many Bluetooth devices are random, fixed or unknown.
+- **"Open"** includes captive-portal hotspots. OWE networks are counted separately.
+
+## Things to try with `wd.py sql` (or `duckdb wardrive.duckdb`)
+
+```sql
+-- APs that showed up between two drives of the same area
+SELECT mac, ssid, security, first_seen FROM networks
+WHERE type='WIFI' AND first_seen >= '2026-12-01' ORDER BY first_seen;
+
+-- Multi-BSSID devices: SSIDs broadcast from many BSSIDs, by vendor
+SELECT ssid, vendor, count(*) n FROM networks WHERE type='WIFI' AND ssid IS NOT NULL
+GROUP BY ALL HAVING n > 3 ORDER BY n DESC;
+
+-- WPA3 adoption by vendor
+SELECT vendor, count(*) total,
+       round(100.0*count(*) FILTER (WHERE security LIKE '%WPA3%')/count(*),1) pct_wpa3
+FROM networks WHERE type='WIFI' AND vendor IS NOT NULL
+GROUP BY vendor HAVING total >= 20 ORDER BY pct_wpa3 DESC;
+
+-- RSSI vs distance from the estimated position, per AP (a start on path-loss fitting)
+SELECT n.mac, s.rssi,
+       6371000*2*asin(sqrt(pow(sin(radians(s.lat-n.est_lat)/2),2) +
+         cos(radians(n.est_lat))*cos(radians(s.lat))*pow(sin(radians(s.lon-n.est_lon)/2),2))) AS dist_m
+FROM sightings s JOIN networks n USING (mac, type) WHERE n.n_loc_points >= 10;
+```
+
+DuckDB's own CLI also has a browser UI (`duckdb -ui wardrive.duckdb`) that's handy for exploring the data.
+
+## Development
+
+`python tests/smoke.py` runs the whole pipeline (ingest, build, report, map, export, forget) on made-up data in a temporary folder. It needs no network and none of your own data.
+
+GitHub runs these on every push and pull request (`.github/`):
+
+- **CI:** ruff checks for real bugs, and the smoke test runs on Python 3.12 and the newest release.
+- **CodeQL:** GitHub's security scan, also run weekly. Results appear under Security, then Code scanning.
+- **Dependabot:** weekly PRs for new duckdb, folium and textual releases (each one runs the smoke test), and monthly PRs for the Actions themselves.
+
+## License
+
+MIT; see [LICENSE](LICENSE). The vendor, Bluetooth and signature lists that `lookups` and `update-lists` download belong to their publishers and are fetched from their sources, not included in this repository.

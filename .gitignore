@@ -1,0 +1,21 @@
+# Your data: never commit these
+*.duckdb
+*.duckdb.wal
+*.html
+*.geojson
+*.parquet
+/*.csv
+*.wiglecsv
+*.ndjson
+*.zip
+*.apk
+
+# Python / tooling
+__pycache__/
+*.pyc
+.ruff_cache/
+.venv/
+
+# Not published yet
+cyd_btclassic/
+pi-rig/

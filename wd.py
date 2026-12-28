@@ -1,0 +1,2633 @@
+#!/usr/bin/env python3
+"""
+wd.py - local analysis for WiGLE-format wardriving logs.
+
+Reads the CSVs written by the WiGLE Android app and by ESP32 wardriving
+firmwares that use the same format (WigleWifi-1.4 / 1.6 headers), loads
+them into a DuckDB database, and builds a per-device table you can report
+on, map, export or query directly.
+
+  python wd.py ingest ~/wardrive/            # load logs (re-imports are skipped)
+  python wd.py lookups                       # fetch OUI + Bluetooth company IDs (optional)
+  python wd.py build                         # rebuild networks (ingest does this for you)
+  python wd.py report                        # text summary
+  python wd.py map -o map.html               # interactive map
+  python wd.py export -o networks.geojson    # for QGIS / Kepler.gl
+  python wd.py sql "SELECT ..."              # ad-hoc queries
+
+Run any subcommand with -h for its options.
+"""
+from __future__ import annotations
+
+import argparse
+import ast
+import collections
+import csv
+import gzip
+import hashlib
+import html
+import io
+import json
+import os
+import re
+import shlex
+import statistics
+import sys
+import tarfile
+import urllib.request
+import zipfile
+from datetime import date, datetime, timezone
+from pathlib import Path
+
+import duckdb
+
+DEFAULT_DB = "wardrive.duckdb"
+CACHE = Path.home() / ".cache" / "wd"
+OUI_SOURCES = [
+    ("https://www.wireshark.org/download/automated/data/manuf", "manuf"),
+    ("https://standards-oui.ieee.org/oui/oui.csv", "oui.csv"),
+]
+BT_COMPANY_URL = ("https://bitbucket.org/bluetooth-SIG/public/raw/main/"
+                  "assigned_numbers/company_identifiers/company_identifiers.yaml")
+
+# WiGLE CSV header -> column name in the sightings table, in table order.
+COLMAP = {
+    "MAC": "mac", "SSID": "ssid", "AuthMode": "auth_mode", "FirstSeen": "seen_at",
+    "Channel": "channel", "Frequency": "frequency", "RSSI": "rssi",
+    "CurrentLatitude": "lat", "CurrentLongitude": "lon",
+    "AltitudeMeters": "alt_m", "AccuracyMeters": "acc_m",
+    "RCOIs": "rcois", "MfgrId": "mfgr_id", "Type": "type",
+}
+NUMERIC = {"channel": "INTEGER", "frequency": "INTEGER", "rssi": "INTEGER",
+           "lat": "DOUBLE", "lon": "DOUBLE", "alt_m": "DOUBLE", "acc_m": "DOUBLE",
+           "mfgr_id": "INTEGER"}
+
+SCHEMA = """
+CREATE SEQUENCE IF NOT EXISTS file_seq;
+CREATE TABLE IF NOT EXISTS files (
+    file_id     INTEGER PRIMARY KEY,
+    path        VARCHAR,
+    sha256      VARCHAR UNIQUE,
+    format      VARCHAR,
+    model       VARCHAR,
+    app_release VARCHAR,
+    imported_at TIMESTAMP,
+    n_rows      BIGINT
+);
+CREATE TABLE IF NOT EXISTS sightings (
+    file_id INTEGER, mac VARCHAR, ssid VARCHAR, auth_mode VARCHAR,
+    seen_at TIMESTAMP, channel INTEGER, frequency INTEGER, rssi INTEGER,
+    lat DOUBLE, lon DOUBLE, alt_m DOUBLE, acc_m DOUBLE,
+    rcois VARCHAR, mfgr_id INTEGER, type VARCHAR
+);
+ALTER TABLE sightings ADD COLUMN IF NOT EXISTS session VARCHAR;
+ALTER TABLE sightings ADD COLUMN IF NOT EXISTS node VARCHAR;
+ALTER TABLE sightings ADD COLUMN IF NOT EXISTS source VARCHAR;
+ALTER TABLE sightings ADD COLUMN IF NOT EXISTS cod INTEGER;
+CREATE TABLE IF NOT EXISTS ray_recordings (
+    name VARCHAR PRIMARY KEY, file_id INTEGER, report_version INTEGER, rayhunter_version VARCHAR,
+    analyzers VARCHAR, n_rows INTEGER, n_skipped INTEGER, first_ts TIMESTAMP, last_ts TIMESTAMP,
+    clock_offset_s DOUBLE
+);
+CREATE TABLE IF NOT EXISTS ray_alerts (
+    recording VARCHAR, packet_ts TIMESTAMP, level VARCHAR, level_n INTEGER, analyzer VARCHAR,
+    message VARCHAR, skipped BOOLEAN, lat DOUBLE, lon DOUBLE, loc_source VARCHAR, loc_gap_s DOUBLE
+);
+ALTER TABLE ray_alerts ADD COLUMN IF NOT EXISTS real_ts TIMESTAMP;
+CREATE TABLE IF NOT EXISTS ray_gps (
+    recording VARCHAR, packet_ts TIMESTAMP, system_ts TIMESTAMP, lat DOUBLE, lon DOUBLE
+);
+CREATE TABLE IF NOT EXISTS tracks (
+    session VARCHAR, node VARCHAR, segment INTEGER, seq INTEGER, ts TIMESTAMP, lat DOUBLE, lon DOUBLE
+);
+CREATE TABLE IF NOT EXISTS wardrives (
+    id VARCHAR PRIMARY KEY, label VARCHAR, start_ts TIMESTAMP, end_ts TIMESTAMP,
+    file_id INTEGER, raw VARCHAR
+);
+CREATE TABLE IF NOT EXISTS oui (prefix VARCHAR, vendor VARCHAR);
+CREATE TABLE IF NOT EXISTS bt_company (id INTEGER, name VARCHAR);
+CREATE TABLE IF NOT EXISTS saved (kind VARCHAR, name VARCHAR, value VARCHAR, PRIMARY KEY (kind, name));
+CREATE TABLE IF NOT EXISTS device_info (
+    type VARCHAR, mac VARCHAR, rnd BOOLEAN, appearance INTEGER, adv_flags INTEGER, heard_by VARCHAR
+);
+CREATE TABLE IF NOT EXISTS bt_appearance (cat INTEGER, name VARCHAR);
+CREATE TABLE IF NOT EXISTS device_svc (type VARCHAR, mac VARCHAR, svc VARCHAR, svc16 INTEGER);
+CREATE TABLE IF NOT EXISTS bt_uuid (uuid16 INTEGER, name VARCHAR);
+CREATE TABLE IF NOT EXISTS signatures (
+    source VARCHAR, family VARCHAR, category VARCHAR,
+    rule VARCHAR, value VARCHAR, descr VARCHAR
+);
+"""
+
+SIGHTING_COLS = list(COLMAP.values()) + ["session", "node", "source"]
+
+# Wi-Fi security class from Android's capability string, e.g.
+# "[WPA2-PSK-CCMP][RSN-SAE-CCMP][ESS][WPS]". Order matters: first match wins.
+SECURITY_CASE = """
+CASE
+    WHEN a.type <> 'WIFI' THEN NULL
+    WHEN a.auth_mode IS NULL OR trim(a.auth_mode) = ''           THEN 'Unknown'
+    WHEN a.auth_mode ILIKE '%WEP%'                               THEN 'WEP'
+    WHEN a.auth_mode ILIKE '%EAP%' OR a.auth_mode ILIKE '%802.1X%'
+         OR a.auth_mode ILIKE '%ENTERPRISE%'                     THEN 'Enterprise'
+    WHEN (a.auth_mode ILIKE '%SAE%' OR a.auth_mode ILIKE '%WPA3%')
+         AND (a.auth_mode ILIKE '%PSK%' OR a.auth_mode ILIKE '%WPA2%') THEN 'WPA2/WPA3 transition'
+    WHEN a.auth_mode ILIKE '%SAE%' OR a.auth_mode ILIKE '%WPA3%' THEN 'WPA3-Personal'
+    WHEN a.auth_mode ILIKE '%OWE%'                               THEN 'OWE (Enhanced Open)'
+    WHEN (a.auth_mode ILIKE '%PSK%'
+          AND (a.auth_mode ILIKE '%WPA2%' OR a.auth_mode ILIKE '%RSN%'))
+         OR a.auth_mode ILIKE '%WPA2%'                           THEN 'WPA2-Personal'
+    WHEN a.auth_mode ILIKE '%WPA%'                               THEN 'WPA (legacy)'
+    ELSE 'Open'
+END"""
+
+BAND_CASE = """
+CASE
+    WHEN a.type <> 'WIFI' THEN NULL
+    WHEN a.frequency BETWEEN 2400 AND 2500 THEN '2.4 GHz'
+    WHEN a.frequency BETWEEN 5150 AND 5924 THEN '5 GHz'
+    WHEN a.frequency BETWEEN 5925 AND 7125 THEN '6 GHz'
+    WHEN a.frequency IS NULL AND a.channel BETWEEN 1 AND 14   THEN '2.4 GHz'
+    WHEN a.frequency IS NULL AND a.channel BETWEEN 32 AND 177 THEN '5 GHz'
+END"""
+
+# Bluetooth Classic "Class of Device": major class in bits 8-12, minor class in bits 2-7.
+COD_CASE = """
+CASE WHEN a.cod IS NULL THEN NULL
+     WHEN (a.cod >> 8) & 31 = 4 THEN 'Audio/video: ' || CASE (a.cod >> 2) & 63
+          WHEN 1 THEN 'headset' WHEN 2 THEN 'hands-free' WHEN 4 THEN 'microphone'
+          WHEN 5 THEN 'loudspeaker' WHEN 6 THEN 'headphones' WHEN 7 THEN 'portable audio'
+          WHEN 8 THEN 'car audio' WHEN 9 THEN 'set-top box' WHEN 10 THEN 'hi-fi'
+          WHEN 11 THEN 'VCR' WHEN 12 THEN 'video camera' WHEN 13 THEN 'camcorder'
+          WHEN 14 THEN 'video monitor' WHEN 15 THEN 'TV / display' WHEN 16 THEN 'video conferencing'
+          WHEN 18 THEN 'gaming / toy' ELSE 'other' END
+     WHEN (a.cod >> 8) & 31 = 2 THEN 'Phone: ' || CASE (a.cod >> 2) & 63
+          WHEN 1 THEN 'cellular' WHEN 2 THEN 'cordless' WHEN 3 THEN 'smartphone'
+          WHEN 4 THEN 'modem / gateway' ELSE 'other' END
+     WHEN (a.cod >> 8) & 31 = 1 THEN 'Computer: ' || CASE (a.cod >> 2) & 63
+          WHEN 1 THEN 'desktop' WHEN 2 THEN 'server' WHEN 3 THEN 'laptop' WHEN 4 THEN 'handheld'
+          WHEN 5 THEN 'palm-size' WHEN 6 THEN 'wearable' WHEN 7 THEN 'tablet' ELSE 'other' END
+     WHEN (a.cod >> 8) & 31 = 3 THEN 'Network access point'
+     WHEN (a.cod >> 8) & 31 = 5 THEN 'Peripheral (keyboard, mouse, controller...)'
+     WHEN (a.cod >> 8) & 31 = 6 THEN 'Imaging (printer, scanner, camera...)'
+     WHEN (a.cod >> 8) & 31 = 7 THEN 'Wearable'
+     WHEN (a.cod >> 8) & 31 = 8 THEN 'Toy'
+     WHEN (a.cod >> 8) & 31 = 9 THEN 'Health'
+     WHEN (a.cod >> 8) & 31 = 0 THEN 'Miscellaneous'
+     ELSE 'Uncategorized'
+END"""
+
+BUILD_SQL = """
+CREATE OR REPLACE TABLE networks AS
+WITH s AS (                     -- drop exact duplicate rows (same log imported twice, etc.)
+    SELECT DISTINCT mac, ssid, auth_mode, seen_at, channel, frequency, rssi,
+                    lat, lon, acc_m, mfgr_id, type, session, node, cod
+    FROM sightings
+    WHERE mac IS NOT NULL AND type IS NOT NULL
+),
+good AS (                       -- sightings usable for location estimates
+    SELECT *, max(rssi) OVER (PARTITION BY type, mac) AS max_rssi
+    FROM s
+    WHERE rssi IS NOT NULL AND lat IS NOT NULL AND lon IS NOT NULL
+      AND NOT (lat = 0 AND lon = 0)
+      AND lat BETWEEN -90 AND 90 AND lon BETWEEN -180 AND 180
+      AND (acc_m IS NULL OR acc_m <= {max_acc})
+),
+w AS (                          -- weight = relative linear power, strongest sightings only
+    SELECT type, mac, lat, lon, pow(10, (rssi - max_rssi) / 10.0) AS wt
+    FROM good
+    WHERE rssi >= max_rssi - {window}
+),
+loc AS (
+    SELECT type, mac,
+           sum(lat * wt) / sum(wt) AS est_lat,
+           sum(lon * wt) / sum(wt) AS est_lon,
+           count(*)                AS n_loc_points
+    FROM w GROUP BY type, mac
+),
+agg AS (
+    SELECT type, mac,
+           mode(ssid) FILTER (WHERE ssid IS NOT NULL AND trim(ssid) <> '') AS ssid,
+           arg_max(auth_mode, seen_at)                       AS auth_mode,
+           mode(channel)   FILTER (WHERE channel > 0)        AS channel,
+           mode(frequency) FILTER (WHERE frequency > 0)      AS frequency,
+           mode(mfgr_id)   FILTER (WHERE mfgr_id IS NOT NULL) AS mfgr_id,
+           mode(cod)       FILTER (WHERE cod IS NOT NULL)     AS cod,
+           max(rssi)                                         AS best_rssi,
+           min(seen_at)                                      AS first_seen,
+           max(seen_at)                                      AS last_seen,
+           count(*)                                          AS n_sightings,
+           count(DISTINCT CAST(seen_at AS DATE))             AS n_days,
+           list(DISTINCT session ORDER BY session) FILTER (WHERE session IS NOT NULL) AS sessions,
+           list(DISTINCT node ORDER BY node)       FILTER (WHERE node IS NOT NULL)    AS nodes
+    FROM s GROUP BY type, mac
+),
+a AS (
+    SELECT *, upper(regexp_replace(mac, '[^0-9A-Fa-f]', '', 'g')) AS machex FROM agg
+)
+SELECT
+    a.type, a.mac, a.ssid, a.auth_mode,
+    {security}                                                   AS security,
+    (a.type = 'WIFI' AND a.auth_mode ILIKE '%WPS%')              AS wps,
+    (a.type = 'WIFI' AND a.auth_mode ILIKE '%TKIP%'
+                     AND a.auth_mode NOT ILIKE '%CCMP%')         AS tkip_only,
+    -- bit 1 of the first octet: set on randomized / virtual / hotspot MACs
+    (substr(a.machex, 2, 1) IN ('2','3','6','7','A','B','E','F')) AS locally_administered,
+    a.channel, a.frequency,
+    {band}                                                       AS band,
+    coalesce(o9.vendor, o7.vendor, o6.vendor)                    AS vendor,
+    a.mfgr_id, bt.name                                           AS bt_company,
+    a.best_rssi, a.first_seen, a.last_seen, a.n_sightings, a.n_days,
+    a.sessions,
+    nullif(list_sort(list_distinct(list_concat(coalesce(a.nodes, []),
+           coalesce(string_split(nullif(di.heard_by, ''), ','), [])))), []) AS nodes,
+    di.rnd,
+    -- Wi-Fi: locally administered bit. Bluetooth: OUI SPY's random-address flag.
+    CASE WHEN a.type = 'WIFI' THEN (substr(a.machex, 2, 1) IN ('2','3','6','7','A','B','E','F'))
+         WHEN a.type = 'BT' THEN coalesce(di.rnd, FALSE)  -- BR/EDR addresses are fixed
+         ELSE di.rnd END                                         AS random_addr,
+    di.appearance, coalesce(ap.name, {cod})                      AS device_class,
+    a.cod,
+    di.adv_flags,
+    l.est_lat, l.est_lon, l.n_loc_points
+FROM a
+LEFT JOIN device_info di    ON di.type = a.type AND di.mac = a.mac
+LEFT JOIN bt_appearance ap  ON ap.cat = di.appearance >> 6
+LEFT JOIN loc l             ON l.type = a.type AND l.mac = a.mac
+LEFT JOIN oui o9            ON o9.prefix = substr(a.machex, 1, 9)
+LEFT JOIN oui o7            ON o7.prefix = substr(a.machex, 1, 7)
+LEFT JOIN oui o6            ON o6.prefix = substr(a.machex, 1, 6)
+LEFT JOIN bt_company bt     ON bt.id = a.mfgr_id
+"""
+
+
+# --------------------------------------------------------------------------- helpers
+
+# Bluetooth GAP appearance categories (appearance value >> 6), from the SIG assigned numbers.
+BT_APPEARANCE = {
+    0: "Unknown", 1: "Phone", 2: "Computer", 3: "Watch", 4: "Clock", 5: "Display",
+    6: "Remote control", 7: "Eyeglasses", 8: "Tag", 9: "Keyring", 10: "Media player",
+    11: "Barcode scanner", 12: "Thermometer", 13: "Heart rate sensor", 14: "Blood pressure",
+    15: "HID (keyboard, mouse, gamepad...)", 16: "Glucose meter", 17: "Running/walking sensor",
+    18: "Cycling", 19: "Control device", 20: "Network device", 21: "Sensor",
+    22: "Light fixture", 23: "Fan", 24: "HVAC", 25: "Air conditioning", 26: "Humidifier",
+    27: "Heating", 28: "Access control", 29: "Motorized device", 30: "Power device",
+    31: "Light source", 32: "Window covering", 33: "Audio sink", 34: "Audio source",
+    35: "Motorized vehicle", 36: "Domestic appliance", 37: "Wearable audio device",
+    38: "Aircraft", 39: "AV equipment", 40: "Display equipment", 41: "Hearing aid",
+    42: "Gaming", 43: "Signage", 49: "Pulse oximeter", 50: "Weight scale",
+    51: "Personal mobility device", 52: "Continuous glucose monitor", 53: "Insulin pump",
+    54: "Medication delivery", 55: "Spirometer", 81: "Outdoor sports activity",
+}
+
+
+def connect(db: str) -> duckdb.DuckDBPyConnection:
+    con = duckdb.connect(db)
+    con.execute(SCHEMA)
+    if con.execute("SELECT count(*) FROM bt_appearance").fetchone()[0] != len(BT_APPEARANCE):
+        con.execute("DELETE FROM bt_appearance")
+        con.executemany("INSERT INTO bt_appearance VALUES (?, ?)", sorted(BT_APPEARANCE.items()))
+    return con
+
+
+def sql_str(value) -> str:
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def read_preheader(path: Path):
+    """WiGLE files start with 'WigleWifi-1.x,appRelease=..,model=..' before the header."""
+    opener = gzip.open if path.name.lower().endswith(".gz") else open
+    with opener(path, "rt", encoding="utf-8", errors="replace") as f:
+        first = f.readline().lstrip("﻿").strip()
+    if first.startswith("WigleWifi"):
+        parts = first.split(",")
+        meta = dict(p.split("=", 1) for p in parts[1:] if "=" in p)
+        return 1, parts[0], meta
+    return 0, None, {}
+
+
+def expand(paths) -> list[Path]:
+    out = []
+    for raw in paths:
+        p = Path(raw).expanduser()
+        if p.is_dir():
+            out += sorted(x for x in p.rglob("*") if x.is_file() and
+                          x.name.lower().endswith((".csv", ".csv.gz", ".wiglecsv", ".json", ".json.gz", ".ndjson", ".zip")))
+        elif p.is_file():
+            out.append(p)
+        else:
+            print(f"not found: {p}", file=sys.stderr)
+    return out
+
+
+def has_networks(con) -> bool:
+    return bool(con.execute(
+        "SELECT 1 FROM information_schema.tables WHERE table_name = 'networks'").fetchone())
+
+
+NETWORKS_NEEDS = {"device_class", "random_addr", "tags", "sessions"}  # newest build columns
+
+
+def require_networks(con):
+    if not has_networks(con):
+        sys.exit("No networks table yet. Run:  python wd.py build")
+    cols = {r[0] for r in con.execute(
+        "SELECT column_name FROM information_schema.columns WHERE table_name = 'networks'").fetchall()}
+    if not NETWORKS_NEEDS <= cols:
+        sys.exit("The networks table was built by an older wd.py. Run:  python wd.py build")
+
+
+def fmt(v) -> str:
+    if v is None:
+        return ""
+    if isinstance(v, float):
+        return f"{v:,.1f}" if abs(v) >= 1000 else (f"{v:.6f}".rstrip("0").rstrip(".") or "0")
+    if isinstance(v, int) and not isinstance(v, bool):
+        return f"{v:,}"
+    if isinstance(v, datetime):
+        return v.strftime("%Y-%m-%d %H:%M")
+    s = str(v)
+    return s if len(s) <= 42 else s[:41] + "…"
+
+
+def print_table(con, title: str, query: str, params=None):
+    cur = con.execute(query, params or [])
+    cols = [d[0] for d in cur.description]
+    rows = cur.fetchall()
+    print(f"\n== {title} ==")
+    if not rows:
+        print("  (none)")
+        return
+    numeric = [all(isinstance(r[i], (int, float)) or r[i] is None for r in rows)
+               for i in range(len(cols))]
+    srows = [[fmt(v) for v in r] for r in rows]
+    widths = [max(len(c), *(len(r[i]) for r in srows)) for i, c in enumerate(cols)]
+
+    def line(vals):
+        return "  " + "  ".join(v.rjust(w) if numeric[i] else v.ljust(w)
+                                for i, (v, w) in enumerate(zip(vals, widths)))
+    print(line(cols))
+    print("  " + "  ".join("-" * w for w in widths))
+    for r in srows:
+        print(line(r))
+
+
+def describe_filters(args) -> str:
+    """The filters as the user typed them, for report headers."""
+    parts = [shlex.quote(t) if " " in t else t for t in (getattr(args, "terms", None) or [])]
+    for opt in ("type", "security", "since", "ssid", "session", "tag", "where"):
+        if getattr(args, opt, None):
+            parts.append(f"--{opt} {shlex.quote(str(getattr(args, opt)))}")
+    return " ".join(parts)
+
+
+def filter_sql(args, con=None) -> str:
+    """WHERE clause shared by report, map and export."""
+    where = ["TRUE"]
+    if getattr(args, "terms", None):
+        try:
+            args.zones = []
+            where.append(terms_sql(con, args.terms, zones=args.zones))
+        except ValueError as e:
+            sys.exit(f"Filter: {e}\nSee: python wd.py fields")
+    if getattr(args, "type", None):
+        types = [t.strip().upper() for t in args.type.split(",")]
+        where.append("type IN (" + ",".join(sql_str(t) for t in types) + ")")
+    if getattr(args, "security", None):
+        secs = [s.strip() for s in args.security.split(",")]
+        where.append("security IN (" + ",".join(sql_str(s) for s in secs) + ")")
+    if getattr(args, "since", None):
+        where.append(f"last_seen >= {sql_str(args.since)}::TIMESTAMP")
+    if getattr(args, "ssid", None):
+        where.append(f"ssid ILIKE {sql_str(args.ssid)}")
+    if getattr(args, "where", None):
+        where.append(f"({args.where})")
+    if getattr(args, "tag", None):
+        where.append(f"array_to_string(tags, '|') ILIKE {sql_str('%' + args.tag + '%')}")
+    if getattr(args, "session", None):
+        ids = [s.strip() for s in args.session.split(",")]
+        where.append("list_has_any(sessions, [" + ",".join(sql_str(i) for i in ids) + "])")
+    return " AND ".join(where)
+
+
+# --------------------------------------------------------------------------- ingest
+
+OUISPY_TYPES = {"wifi": "WIFI", "ap": "WIFI", "ble": "BLE", "bt": "BT", "classic": "BT",
+                "802154": "802.15.4", "15.4": "802.15.4", "zigbee": "802.15.4"}
+
+
+def chan_to_freq(band, ch):
+    try:
+        ch = int(ch)
+    except (TypeError, ValueError):
+        return None
+    b = str(band or "").lower()
+    if b.startswith("6"):
+        return 5950 + 5 * ch
+    if b.startswith("5"):
+        return 5000 + 5 * ch
+    if b.startswith("2") or (not b and 1 <= ch <= 14):
+        return 2484 if ch == 14 else 2407 + 5 * ch
+    if not b and 32 <= ch <= 177:
+        return 5000 + 5 * ch
+    return None
+
+
+def epoch_or_iso(v):
+    """OUI SPY uses epoch seconds for sightings and ISO 8601 for wardrives."""
+    if v in (None, ""):
+        return None
+    try:
+        return datetime.fromtimestamp(float(v), timezone.utc).replace(tzinfo=None)
+    except (TypeError, ValueError, OverflowError, OSError):
+        pass
+    try:
+        return datetime.fromisoformat(str(v).replace("Z", "+00:00")).astimezone(
+            timezone.utc).replace(tzinfo=None)
+    except ValueError:
+        return None
+
+
+def import_tracks(con, tracks, tmp: Path) -> int:
+    """OUI SPY routes: {wardrive: {node: [[ [ts, lat, lon], ... ], ...segments]}}.
+    Each wardrive's routes are replaced by the newest export's."""
+    if not isinstance(tracks, dict):
+        return 0
+    rows = []
+    for sess, nodes in tracks.items():
+        if not isinstance(nodes, dict):
+            continue
+        for node, segs in nodes.items():
+            if not isinstance(segs, list) or not segs:
+                continue
+            if isinstance(segs[0], (list, tuple)) and segs[0] and isinstance(segs[0][0], (int, float)):
+                segs = [segs]  # a flat list of points: one segment
+            for si, seg in enumerate(segs):
+                for pi, pt in enumerate(seg if isinstance(seg, list) else []):
+                    if isinstance(pt, dict):
+                        ts, la, lo = pt.get("ts", pt.get("t")), pt.get("lat"), pt.get("lon")
+                    elif isinstance(pt, (list, tuple)) and len(pt) >= 3:
+                        ts, la, lo = pt[0], pt[1], pt[2]
+                    else:
+                        continue
+                    t = epoch_or_iso(ts)
+                    if la is None or lo is None:
+                        continue
+                    rows.append([str(sess), str(node), si, pi,
+                                 t.isoformat(sep=" ") if t else "", la, lo])
+    if not rows:
+        return 0
+    with open(tmp, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["session", "node", "segment", "seq", "ts", "lat", "lon"])
+        w.writerows(rows)
+    sessions = sorted({r[0] for r in rows})
+    con.execute("DELETE FROM tracks WHERE session IN (" + ",".join(sql_str(x) for x in sessions) + ")")
+    con.execute(f"""INSERT INTO tracks SELECT * FROM read_csv({sql_str(tmp)}, header=true, nullstr='',
+        columns={{'session': 'VARCHAR', 'node': 'VARCHAR', 'segment': 'INTEGER', 'seq': 'INTEGER',
+                  'ts': 'TIMESTAMP', 'lat': 'DOUBLE', 'lon': 'DOUBLE'}})""")
+    return len(rows)
+
+
+def first_line(p: Path) -> str:
+    opener = gzip.open if p.name.lower().endswith(".gz") else open
+    with opener(p, "rt", encoding="utf-8", errors="replace") as f:
+        return f.readline().lstrip("\ufeff").strip()
+
+
+def import_btclassic(con, p: Path, digest: str, header: str) -> int:
+    """Bluetooth Classic log from an ESP32 logger (first line '#wd-btclassic-1,node=...').
+    No GPS in the file: `build` places each sighting on your OUI SPY route by time."""
+    meta = dict(x.split("=", 1) for x in header.split(",")[1:] if "=" in x)
+    node = meta.get("node")
+    src = (f"read_csv({sql_str(p)}, skip=1, header=true, delim=',', quote='\"', "
+           "null_padding=true, ignore_errors=true, columns={'ts_utc': 'VARCHAR', 'mac': 'VARCHAR', "
+           "'name': 'VARCHAR', 'cod': 'VARCHAR', 'rssi': 'VARCHAR', 'scan': 'VARCHAR', "
+           "'timed': 'VARCHAR'})")
+    con.begin()
+    try:
+        fid = con.execute("SELECT nextval('file_seq')").fetchone()[0]
+        con.execute(f"""
+            INSERT INTO sightings (file_id, mac, ssid, auth_mode, seen_at, rssi, type, node, source, cod)
+            SELECT {fid}, upper(trim(mac)), nullif(name, ''), 'Classic [BT]',
+                   CASE WHEN timed = '1' THEN TRY_CAST(replace(replace(ts_utc, 'T', ' '), 'Z', '') AS TIMESTAMP) END,
+                   TRY_CAST(nullif(rssi, '') AS INTEGER), 'BT', {sql_str(node) if node else 'NULL'},
+                   'btclassic',
+                   CASE WHEN cod ILIKE '0x%' THEN TRY_CAST(cod AS INTEGER)
+                        ELSE TRY_CAST(nullif(cod, '') AS INTEGER) END
+            FROM {src} WHERE nullif(trim(mac), '') IS NOT NULL""")
+        n, untimed = con.execute("SELECT count(*), count(*) FILTER (WHERE seen_at IS NULL) "
+                                 "FROM sightings WHERE file_id = ?", [fid]).fetchone()
+        con.execute("INSERT INTO files VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    [fid, str(p), digest, header.split(",")[0].lstrip("#"), node, None, datetime.now(), n])
+        con.commit()
+    except duckdb.Error as e:
+        con.rollback()
+        print(f"  error importing {p}: {e}")
+        return 0
+    print(f"  {n:>9,} rows  {p}  [Bluetooth Classic log{', ' + node if node else ''}"
+          f"{f', {untimed:,} before the clock was set (can' + chr(39) + 't be placed)' if untimed else ''}]")
+    return n
+
+
+def locate_by_route(con, max_gap_s: float = 60.0) -> None:
+    """Place sightings that have a time but no GPS (Bluetooth Classic logs) on the
+    nearest OUI SPY route point in time, if one is within max_gap_s. Redone on every
+    build, so routes imported later are used too."""
+    con.execute("UPDATE sightings SET lat = NULL, lon = NULL WHERE source = 'btclassic'")
+    if not con.execute("SELECT count(*) FROM tracks WHERE ts IS NOT NULL").fetchone()[0]:
+        return
+    con.execute("""
+        CREATE OR REPLACE TEMP TABLE route_loc AS
+        WITH s AS (SELECT rowid AS rid, seen_at FROM sightings
+                   WHERE source = 'btclassic' AND seen_at IS NOT NULL),
+        tr AS (SELECT ts, lat, lon FROM tracks WHERE ts IS NOT NULL),
+        before AS (SELECT s.rid, s.seen_at, t.ts AS t1, t.lat AS la1, t.lon AS lo1
+                   FROM s ASOF LEFT JOIN tr t ON s.seen_at >= t.ts),
+        after AS (SELECT s.rid, t.ts AS t2, t.lat AS la2, t.lon AS lo2
+                  FROM s ASOF LEFT JOIN tr t ON s.seen_at <= t.ts),
+        both_ AS (SELECT b.rid,
+                         (epoch_ms(b.seen_at) - epoch_ms(t1)) / 1000.0 AS g1, la1, lo1,
+                         (epoch_ms(t2) - epoch_ms(b.seen_at)) / 1000.0 AS g2, la2, lo2
+                  FROM before b JOIN after a ON a.rid = b.rid)
+        SELECT rid,
+               CASE WHEN g2 IS NULL OR (g1 IS NOT NULL AND g1 <= g2) THEN la1 ELSE la2 END AS lat,
+               CASE WHEN g2 IS NULL OR (g1 IS NOT NULL AND g1 <= g2) THEN lo1 ELSE lo2 END AS lon,
+               least(coalesce(g1, 1e12), coalesce(g2, 1e12)) AS gap
+        FROM both_""")
+    con.execute(f"""UPDATE sightings SET lat = r.lat, lon = r.lon
+                    FROM route_loc r WHERE sightings.rowid = r.rid AND r.gap <= {float(max_gap_s)}""")
+
+
+def import_ouispy(con, p: Path, digest: str, existing_fid=None) -> int:
+    """OUI SPY Recon 'Export everything wardriven as JSON' (format oui-spy-wardrive).
+
+    Exports are cumulative, so sightings already in the database are skipped."""
+    opener = gzip.open if p.name.lower().endswith(".gz") else open
+    try:
+        with opener(p, "rt", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError) as e:
+        print(f"  error reading {p}: {e}")
+        return 0
+    if not isinstance(data, dict) or data.get("format") != "oui-spy-wardrive":
+        print(f"  skip (not an OUI SPY wardrive export)  {p}")
+        return 0
+
+    devices = data.get("devices") or []
+    dev = {(str(d.get("kind", "")).lower(), str(d.get("mac", "")).upper()): d
+           for d in devices if isinstance(d, dict)}
+
+    def row(d, kind, mac, ts, rssi, lat, lon, acc, session, node):
+        typ = OUISPY_TYPES.get(kind, kind.upper() or None)
+        name = d.get("name") or d.get("ssid")
+        ch = d.get("ch") if typ == "WIFI" else None
+        return [mac, name, d.get("sec") if typ == "WIFI" else None, epoch_or_iso(ts),
+                ch, chan_to_freq(d.get("band"), ch) if typ == "WIFI" else None,
+                rssi, lat, lon, None, acc, None, d.get("mfr"), typ, session, node, "oui-spy"]
+
+    cols, rows = data.get("sightings_columns"), data.get("sightings")
+    out = []
+    if cols and rows:
+        idx = {c: i for i, c in enumerate(cols)}
+        for r in rows:
+            if isinstance(r, dict):
+                g = r.get
+            else:
+                g = (lambda c, r=r: r[idx[c]] if c in idx and idx[c] < len(r) else None)
+            kind, mac = str(g("kind") or "").lower(), str(g("mac") or "").upper()
+            if mac:
+                out.append(row(dev.get((kind, mac), {}), kind, mac, g("ts"), g("rssi"),
+                               g("lat"), g("lon"), g("acc"), g("wardrive"), g("node")))
+        mode = "sightings"
+    else:  # no per-sighting rows: one row per device at its best position
+        for (kind, mac), d in dev.items():
+            sess = d.get("sessions") or [None]
+            out.append(row(d, kind, mac, d.get("last") or d.get("first"), d.get("rssi"),
+                           d.get("lat"), d.get("lon"), d.get("acc"), sess[-1], d.get("node")))
+        mode = "devices only (best position per device)"
+
+    CACHE.mkdir(parents=True, exist_ok=True)
+    tmp = CACHE / "ouispy_import.csv"
+    with open(tmp, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(SIGHTING_COLS)
+        for r in out:
+            w.writerow(["" if v is None else (v.isoformat(sep=" ") if isinstance(v, datetime) else v)
+                        for v in r])
+    types = {"mac": "VARCHAR", "ssid": "VARCHAR", "auth_mode": "VARCHAR", "seen_at": "TIMESTAMP",
+             "rcois": "VARCHAR", "type": "VARCHAR", "session": "VARCHAR", "node": "VARCHAR",
+             "source": "VARCHAR", **NUMERIC}
+    col_spec = "{" + ", ".join(f"'{c}': '{types[c]}'" for c in SIGHTING_COLS) + "}"
+    key = " AND ".join(f"s.{c} IS NOT DISTINCT FROM t.{c}"
+                       for c in ("mac", "type", "seen_at", "rssi", "lat", "lon", "node"))
+
+    con.begin()
+    try:
+        fid = existing_fid or con.execute("SELECT nextval('file_seq')").fetchone()[0]
+        before = con.execute("SELECT count(*) FROM sightings WHERE file_id = ?", [fid]).fetchone()[0]
+        con.execute(f"""
+            INSERT INTO sightings (file_id, {', '.join(SIGHTING_COLS)})
+            SELECT {fid}, t.* FROM read_csv({sql_str(tmp)}, header=true, nullstr='',
+                                            columns={col_spec}) t
+            WHERE NOT EXISTS (SELECT 1 FROM sightings s WHERE s.source = 'oui-spy' AND {key})""")
+        n = con.execute("SELECT count(*) FROM sightings WHERE file_id = ?",
+                        [fid]).fetchone()[0] - before
+        svc_rows = {(OUISPY_TYPES.get(k, k.upper()), m, sv)
+                    for (k, m), d in dev.items() for sv in (norm_svc(x) for x in d.get("svc") or []) if sv}
+        if svc_rows:
+            with open(tmp, "w", newline="", encoding="utf-8") as f:
+                w = csv.writer(f)
+                w.writerow(["type", "mac", "svc", "svc16"])
+                for t_, m, sv in svc_rows:
+                    w.writerow([t_, m, sv, int(sv, 16) if len(sv) == 4 else ""])
+            con.execute(f"""
+                INSERT INTO device_svc
+                SELECT DISTINCT t.* FROM read_csv({sql_str(tmp)}, header=true, nullstr='',
+                    columns={{'type': 'VARCHAR', 'mac': 'VARCHAR', 'svc': 'VARCHAR', 'svc16': 'INTEGER'}}) t
+                WHERE NOT EXISTS (SELECT 1 FROM device_svc d
+                                  WHERE d.type = t.type AND d.mac = t.mac AND d.svc = t.svc)""")
+        info = []
+        for (k, m), d in dev.items():
+            typ = OUISPY_TYPES.get(k, k.upper())
+            by = [str(x) for x in (d.get("by") or [])]
+            info.append([typ, m,
+                         bool(d.get("rnd")) if typ in ("BLE", "BT") else "",
+                         d.get("app", ""), d.get("fl", ""), ",".join(by)])
+        if info:
+            with open(tmp, "w", newline="", encoding="utf-8") as f:
+                w = csv.writer(f)
+                w.writerow(["type", "mac", "rnd", "appearance", "adv_flags", "heard_by"])
+                w.writerows(info)
+            src_info = (f"read_csv({sql_str(tmp)}, header=true, nullstr='', columns={{'type': 'VARCHAR', "
+                        "'mac': 'VARCHAR', 'rnd': 'BOOLEAN', 'appearance': 'INTEGER', "
+                        "'adv_flags': 'INTEGER', 'heard_by': 'VARCHAR'})")
+            con.execute(f"DELETE FROM device_info d USING {src_info} t "
+                        "WHERE d.type = t.type AND d.mac = t.mac")
+            con.execute(f"INSERT INTO device_info SELECT * FROM {src_info}")
+        for w_ in data.get("wardrives") or []:
+            if isinstance(w_, dict) and w_.get("id"):
+                con.execute("INSERT OR REPLACE INTO wardrives VALUES (?, ?, ?, ?, ?, ?)",
+                            [str(w_["id"]), w_.get("label"), epoch_or_iso(w_.get("start")),
+                             epoch_or_iso(w_.get("end")), fid, json.dumps(w_)])
+        n_track = import_tracks(con, data.get("tracks"), tmp)
+        if existing_fid is None:
+            con.execute("INSERT INTO files VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        [fid, str(p), digest, f"oui-spy-wardrive v{data.get('version', '?')}",
+                         "OUI SPY Recon", None, datetime.now(), n])
+        con.commit()
+    except duckdb.Error as e:
+        con.rollback()
+        print(f"  error importing {p}: {e}")
+        return 0
+    finally:
+        tmp.unlink(missing_ok=True)
+
+    skipped = len(out) - n
+    print(f"  {n:>9,} rows  {p}  [OUI SPY JSON: {len(data.get('wardrives') or [])} wardrives, "
+          f"{len(dev):,} devices, {mode}, {len(svc_rows):,} service UUIDs, "
+          f"{n_track:,} route points"
+          f"{f', {skipped:,} already imported' if skipped else ''}]")
+    extra = sorted(set(data) - {"format", "version", "exported", "wardrives", "devices",
+                                "sightings_columns", "sightings", "tracks"})
+    if extra:
+        print(f"            (not imported yet: {', '.join(extra)})")
+    return n
+
+
+def cmd_ingest(args):
+    con = connect(args.db)
+    paths = expand(args.paths)
+    if not paths:
+        sys.exit("No CSV files found.")
+    total = 0
+    for p in paths:
+        digest = file_sha256(p)
+        seen = con.execute("SELECT file_id FROM files WHERE sha256 = ?", [digest]).fetchone()
+        if re.match(r"(rtl433-\d{6}\.json|gps-\d{6}\.ndjson)$", p.name.lower()):
+            print(f"  skip (Pi rig rtl_433 / GPS track; not imported yet)  {p}")
+            continue
+        is_json = p.name.lower().endswith((".json", ".json.gz"))
+        is_ray = p.name.lower().endswith((".ndjson", ".zip"))
+        if seen and not ((is_json or is_ray) and args.reimport):
+            print(f"  skip (already imported)  {p}")
+            continue
+        if is_json:
+            total += import_ouispy(con, p, digest, existing_fid=seen[0] if seen else None)
+            continue
+        if is_ray:
+            import_rayhunter(con, p, digest, seen[0] if seen else None, args.ray_offset)
+            continue
+        head = first_line(p)
+        if head.startswith("#wd-btclassic"):
+            total += import_btclassic(con, p, digest, head)
+            continue
+        skip, fmt_ver, meta = read_preheader(p)
+        if not args.oui_spy_csv and (p.name.lower().startswith("oui-spy_wardrive_")
+                                     or "oui-spy" in str(meta.get("model", "")).lower()):
+            print(f"  skip (OUI SPY WiGLE CSV: import the app's JSON export instead, which has the "
+                  f"wardrives and routes; --oui-spy-csv to import it anyway)  {p}")
+            continue
+        src = (f"read_csv({sql_str(p)}, skip={skip}, header=true, all_varchar=true, "
+               f"delim=',', quote='\"', null_padding=true, ignore_errors=true)")
+        try:
+            cols = [r[0] for r in con.execute(f"DESCRIBE SELECT * FROM {src}").fetchall()]
+        except duckdb.Error as e:
+            print(f"  error reading {p}: {e}")
+            continue
+        if not {"MAC", "Type"} <= set(cols):
+            print(f"  skip (not a WiGLE CSV)  {p}")
+            continue
+
+        exprs = []
+        for header, name in COLMAP.items():
+            q = f'"{header}"'
+            if header not in cols:
+                typ = NUMERIC.get(name, "TIMESTAMP" if name == "seen_at" else "VARCHAR")
+                exprs.append(f"NULL::{typ}")
+            elif name in ("mac", "type"):
+                exprs.append(f"upper(trim({q}))")
+            elif name == "seen_at":
+                exprs.append(f"coalesce(TRY_CAST({q} AS TIMESTAMP), "
+                             f"try_strptime({q}, '%Y-%m-%d %H:%M:%S'))")
+            elif name in NUMERIC:
+                exprs.append(f"TRY_CAST(nullif(trim({q}), '') AS {NUMERIC[name]})")
+            else:
+                exprs.append(f"nullif({q}, '')")
+
+        con.begin()
+        try:
+            fid = con.execute("SELECT nextval('file_seq')").fetchone()[0]
+            con.execute(f"INSERT INTO sightings (file_id, {', '.join(SIGHTING_COLS)}) "
+                        f"SELECT {fid}, {', '.join(exprs)}, NULL, NULL, 'wigle' "
+                        f"FROM {src} WHERE nullif(trim(\"MAC\"), '') IS NOT NULL")
+            n = con.execute("SELECT count(*) FROM sightings WHERE file_id = ?", [fid]).fetchone()[0]
+            con.execute("INSERT INTO files VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        [fid, str(p), digest, fmt_ver, meta.get("model"),
+                         meta.get("appRelease"), datetime.now(), n])
+            con.commit()
+        except duckdb.Error as e:
+            con.rollback()
+            print(f"  error importing {p}: {e}")
+            continue
+        total += n
+        print(f"  {n:>9,} rows  {p}  [{fmt_ver or 'no WiGLE header'}"
+              f"{', ' + meta['model'] if meta.get('model') else ''}]")
+    locate_ray_alerts(con)
+    print(f"\nImported {total:,} rows.")
+    if total or not has_networks(con):
+        auto_build(con, args)
+
+
+# --------------------------------------------------------------------------- rayhunter
+
+RAY_LEVELS = {"informational": 0, "info": 0, "low": 1, "medium": 2, "high": 3}
+RAY_LEVEL_NAMES = {0: "Informational", 1: "Low", 2: "Medium", 3: "High"}
+RAY_COLORS = {0: "#888888", 1: "#e6b800", 2: "#ff7f0e", 3: "#d62728"}
+RAY_MAX_GAP_S = 120  # how far (seconds) a GPS fix or route point may be from an alert
+
+
+def ray_level(event_type) -> int:
+    """'Low' (report v2) or {'type': 'QualitativeWarning', 'severity': 'Low'} (older reports)."""
+    if isinstance(event_type, dict):
+        if event_type.get("type") == "Informational":
+            return 0
+        event_type = event_type.get("severity", "")
+    return RAY_LEVELS.get(str(event_type).lower(), 0)
+
+
+def ray_name(filename: str) -> str:
+    n = Path(filename).name
+    for suffix in (".zip", "-gps.ndjson", ".ndjson"):
+        if n.endswith(suffix):
+            return n[: -len(suffix)]
+    return n
+
+
+def parse_ray_report(text: str):
+    """Rayhunter analysis NDJSON -> (metadata, [(packet_ts, skipped_reason, events)])."""
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return {}, []
+    meta = json.loads(lines[0])
+    if not isinstance(meta, dict) or "analyzers" not in meta:
+        raise ValueError("first line isn't a Rayhunter report header")
+    rows = []
+    for ln in lines[1:]:
+        r = json.loads(ln)
+        if "analysis" in r:  # report format v1
+            for a in r.get("analysis") or []:
+                rows.append((a.get("timestamp"), None, a.get("events") or []))
+            for reason in r.get("skipped_message_reasons") or []:
+                rows.append((r.get("timestamp"), reason, []))
+        else:
+            rows.append((r.get("packet_timestamp"), r.get("skipped_message_reason"), r.get("events") or []))
+    return meta, rows
+
+
+def parse_ray_gps(text: str):
+    out = []
+    for ln in text.splitlines():
+        if not ln.strip():
+            continue
+        try:
+            r = json.loads(ln)
+            out.append((r.get("latest_packet_timestamp"), r["system_time"], float(r["lat"]), float(r["lon"])))
+        except (ValueError, KeyError, TypeError):
+            continue  # Rayhunter skips malformed lines too
+    return out
+
+
+def ray_store_report(con, name: str, fid: int, text: str, offset) -> tuple[int, int]:
+    meta, rows = parse_ray_report(text)
+    names = [a.get("name") or f"analyzer {i}" for i, a in enumerate(meta.get("analyzers") or [])]
+    alerts, times = [], []
+    for ts, reason, events in rows:
+        t = epoch_or_iso(ts)
+        if t:
+            times.append(t)
+        for i, e in enumerate(events):
+            if e:
+                lvl = ray_level(e.get("event_type"))
+                alerts.append((name, t, RAY_LEVEL_NAMES[lvl], lvl,
+                               names[i] if i < len(names) else f"analyzer {i}",
+                               e.get("message"), reason is not None))
+    con.execute("DELETE FROM ray_alerts WHERE recording = ?", [name])
+    if alerts:
+        con.executemany("INSERT INTO ray_alerts (recording, packet_ts, level, level_n, analyzer, "
+                        "message, skipped) VALUES (?, ?, ?, ?, ?, ?, ?)", alerts)
+    rt = meta.get("rayhunter") or {}
+    prev = con.execute("SELECT clock_offset_s FROM ray_recordings WHERE name = ?", [name]).fetchone()
+    con.execute("INSERT OR REPLACE INTO ray_recordings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [name, fid, meta.get("report_version"), rt.get("rayhunter_version"),
+                 json.dumps(meta.get("analyzers") or []), len(rows),
+                 sum(1 for r in rows if r[1] is not None),
+                 min(times) if times else None, max(times) if times else None,
+                 offset if offset is not None else (prev[0] if prev else None)])
+    return len(rows), len(alerts)
+
+
+def ray_store_gps(con, name: str, text: str) -> int:
+    recs = parse_ray_gps(text)
+    con.execute("DELETE FROM ray_gps WHERE recording = ?", [name])
+    if recs:
+        con.executemany("INSERT INTO ray_gps VALUES (?, ?, ?, ?, ?)", [
+            (name, datetime.fromtimestamp(p, timezone.utc).replace(tzinfo=None) if p is not None else None,
+             datetime.fromtimestamp(s, timezone.utc).replace(tzinfo=None), la, lo) for p, s, la, lo in recs])
+    return len(recs)
+
+
+def import_rayhunter(con, p: Path, digest: str, existing_fid, offset) -> int:
+    """A Rayhunter recording: the zip from its web UI (/api/zip/NAME), or the
+    NAME.ndjson analysis report and/or NAME-gps.ndjson location file."""
+    files: dict[str, str] = {}
+    if p.name.lower().endswith(".zip"):
+        with zipfile.ZipFile(p) as z:
+            for m in z.namelist():
+                if m.lower().endswith(".ndjson"):
+                    files[Path(m).name] = z.read(m).decode("utf-8", "replace")
+        if not files:
+            print(f"  skip (zip has no Rayhunter .ndjson files)  {p}")
+            return 0
+    else:
+        files[p.name] = p.read_text(encoding="utf-8", errors="replace")
+    con.begin()
+    try:
+        fid = existing_fid or con.execute("SELECT nextval('file_seq')").fetchone()[0]
+        summary = []
+        for fname, text in sorted(files.items()):
+            name = ray_name(fname)
+            if fname.endswith("-gps.ndjson"):
+                summary.append(f"{ray_store_gps(con, name, text):,} GPS fixes")
+            else:
+                n_rows, n_alerts = ray_store_report(con, name, fid, text, offset)
+                summary.append(f"{n_rows:,} report rows, {n_alerts:,} alerts")
+        if existing_fid is None:
+            con.execute("INSERT INTO files VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        [fid, str(p), digest, "rayhunter", "Rayhunter", None, datetime.now(), 0])
+        con.commit()
+    except (ValueError, duckdb.Error) as e:
+        con.rollback()
+        print(f"  error importing {p}: {e}")
+        return 0
+    print(f"  Rayhunter {ray_name(p.name)}: {'; '.join(summary)}  {p}")
+    return 0
+
+
+def locate_ray_alerts(con, max_gap: float = RAY_MAX_GAP_S) -> None:
+    """Give each Rayhunter alert a position. In order of preference:
+    1. Rayhunter's own GPS file: a fixed location, or the fix nearest in modem time.
+    2. The OUI SPY route point nearest in time, after converting modem time to
+       real time (offset estimated from Rayhunter's GPS file, or set with
+       ingest --ray-offset).
+    Nothing is assigned if the nearest point is more than max_gap seconds away."""
+    from bisect import bisect_left
+    alerts = con.execute("""SELECT rowid, recording, epoch_ms(packet_ts) / 1000.0 FROM ray_alerts
+                            WHERE packet_ts IS NOT NULL""").fetchall()
+    if not alerts:
+        return
+    offsets = {n: o for n, o in con.execute("SELECT name, clock_offset_s FROM ray_recordings").fetchall()}
+    gps: dict[str, list] = {}
+    for rec, pt, st, la, lo in con.execute(
+            "SELECT recording, epoch_ms(packet_ts) / 1000.0, epoch_ms(system_ts) / 1000.0, lat, lon "
+            "FROM ray_gps ORDER BY recording, packet_ts NULLS FIRST").fetchall():
+        gps.setdefault(rec, []).append((pt, st, la, lo))
+    route = con.execute("SELECT epoch_ms(ts) / 1000.0, lat, lon FROM tracks "
+                        "WHERE ts IS NOT NULL ORDER BY ts").fetchall()
+    route_t = [r[0] for r in route]
+
+    def nearest(ts_list, t):
+        i = bisect_left(ts_list, t)
+        best = None
+        for j in (i - 1, i):
+            if 0 <= j < len(ts_list) and (best is None or abs(ts_list[j] - t) < abs(ts_list[best] - t)):
+                best = j
+        return best
+
+    updates = []
+    for rowid, rec, t in alerts:
+        fixes = gps.get(rec, [])
+        loc = None
+        timed = [f for f in fixes if f[0] is not None]
+        if fixes and not timed:  # fixed mode: one location for the whole recording
+            loc = (fixes[0][2], fixes[0][3], "rayhunter-fixed", 0.0)
+        elif timed:
+            j = nearest([f[0] for f in timed], t)
+            gap = abs(timed[j][0] - t)
+            if gap <= max_gap:
+                loc = (timed[j][2], timed[j][3], "rayhunter-gps", gap)
+        if loc is None and route_t:
+            off = offsets.get(rec)
+            if off is None and timed:
+                off = statistics.median(f[1] - f[0] for f in timed)
+            wall = t + (off or 0.0)
+            j = nearest(route_t, wall)
+            gap = abs(route_t[j] - wall)
+            if gap <= max_gap:
+                loc = (route[j][1], route[j][2], "route", gap)
+        off = offsets.get(rec)
+        if off is None and timed:
+            off = statistics.median(f[1] - f[0] for f in timed)
+        real = datetime.fromtimestamp(t + (off or 0.0), timezone.utc).replace(tzinfo=None)
+        updates.append((rowid, *(loc or (None, None, None, None)), real))
+    con.execute("CREATE OR REPLACE TEMP TABLE ray_loc "
+                "(rid BIGINT, lat DOUBLE, lon DOUBLE, src VARCHAR, gap DOUBLE, real_ts TIMESTAMP)")
+    con.executemany("INSERT INTO ray_loc VALUES (?, ?, ?, ?, ?, ?)", updates)
+    con.execute("""UPDATE ray_alerts SET lat = l.lat, lon = l.lon, loc_source = l.src, loc_gap_s = l.gap,
+                          real_ts = l.real_ts
+                   FROM ray_loc l WHERE ray_alerts.rowid = l.rid""")
+
+
+def add_ray_layer(con, m, args) -> None:
+    import folium
+    if getattr(args, "no_ray", False):
+        return
+    min_level = RAY_LEVELS.get(str(getattr(args, "ray_level", "low")).lower(), 1)
+    rows = con.execute("""SELECT recording, coalesce(real_ts, packet_ts), level, level_n, analyzer, message, skipped,
+                                 lat, lon, loc_source, loc_gap_s
+                          FROM ray_alerts WHERE lat IS NOT NULL AND level_n >= ?
+                          ORDER BY packet_ts""", [min_level]).fetchall()
+    zones = getattr(args, "zones", []) or []
+    shown = []
+    for r in rows:
+        la, lo = r[7], r[8]
+        if any((k == "out" and metres(la, lo, zl, zo) <= rad) or (k == "in" and metres(la, lo, zl, zo) > rad)
+               for k, zl, zo, rad in zones):
+            continue
+        shown.append(r)
+    if not shown:
+        return
+    fg = folium.FeatureGroup(name=f"Rayhunter alerts ({len(shown):,})")
+    for rec, ts, level, lvl, analyzer, msg, skipped, la, lo, src, gap in shown:
+        body = "<br>".join([
+            f"<b>Rayhunter: {html.escape(level)}</b>",
+            f"<b>Analyzer:</b> {html.escape(analyzer or '')}",
+            f"<b>Message:</b> {html.escape(msg or '')}",
+            f"<b>Time (UTC):</b> {html.escape(fmt(ts))}",
+            f"<b>Recording:</b> {html.escape(rec)}",
+            f"<b>Located by:</b> {html.escape(src or '')}"
+            + (f" ({gap:.0f} s away)" if gap else ""),
+        ] + (["<i>from a packet Rayhunter couldn't fully parse</i>"] if skipped else []))
+        folium.CircleMarker([la, lo], radius=8 + 2 * lvl, weight=3, color="#000000",
+                            fill=True, fill_color=RAY_COLORS[lvl], fill_opacity=0.9,
+                            popup=folium.Popup(body, max_width=360),
+                            tooltip=html.escape(f"Rayhunter {level}: {analyzer}")).add_to(fg)
+    fg.add_to(m)
+
+
+# --------------------------------------------------------------------------- lookups
+
+def fetch(url: str, dest: Path):
+    req = urllib.request.Request(url, headers={"User-Agent": "wd.py (wardrive analysis)"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        dest.write_bytes(r.read())
+
+
+def parse_oui(path: Path) -> list[tuple[str, str]]:
+    """Wireshark 'manuf' or IEEE 'oui.csv' -> [(hex prefix, vendor)]."""
+    text = path.read_text(encoding="utf-8", errors="replace")
+    rows: dict[str, str] = {}
+    if text.lstrip("﻿").startswith("Registry,"):
+        for rec in csv.DictReader(text.lstrip("﻿").splitlines()):
+            a = (rec.get("Assignment") or "").strip().upper()
+            name = (rec.get("Organization Name") or "").strip()
+            if a and name:
+                rows[a] = name
+    else:
+        for line in text.splitlines():
+            if not line.strip() or line.startswith("#"):
+                continue
+            parts = line.split("\t")
+            if len(parts) < 2:
+                continue
+            mac, _, bits = parts[0].strip().partition("/")
+            hexs = re.sub(r"[^0-9A-Fa-f]", "", mac).upper()
+            n = int(bits) // 4 if bits.isdigit() else 6
+            name = parts[2].strip() if len(parts) > 2 and parts[2].strip() else parts[1].strip()
+            if len(hexs) >= n and name:
+                rows[hexs[:n]] = name
+    return sorted(rows.items())
+
+
+def parse_bt(path: Path) -> list[tuple[int, str]]:
+    """Bluetooth SIG company_identifiers.yaml, or a CSV of id,name (id decimal or 0x hex)."""
+    text = path.read_text(encoding="utf-8", errors="replace")
+    rows = {}
+    if path.suffix.lower() == ".csv":
+        for rec in csv.reader(text.lstrip("\ufeff").splitlines()):
+            if len(rec) >= 2:
+                try:
+                    rows[int(rec[0], 0)] = rec[1].strip()
+                except ValueError:
+                    continue  # header or junk
+        return sorted(rows.items())
+    for m in re.finditer(r"value:\s*0x([0-9A-Fa-f]+)\s*\n\s*name:\s*(.+)", text):
+        name = m.group(2).strip()
+        if len(name) >= 2 and name[0] == name[-1] and name[0] in "'\"":
+            name = name[1:-1]
+        rows[int(m.group(1), 16)] = name.replace("''", "'")
+    return sorted(rows.items())
+
+
+def load_lookup(con, table: str, rows, cols: str):
+    tsv = CACHE / f"{table}.tsv"
+    with open(tsv, "w", encoding="utf-8") as f:
+        for k, v in rows:
+            f.write(f"{k}\t{str(v).replace(chr(9), ' ')}\n")
+    con.execute(f"DELETE FROM {table}")
+    con.execute(f"INSERT INTO {table} SELECT DISTINCT * FROM read_csv({sql_str(tsv)}, "
+                f"delim='\t', header=false, quote='', columns={cols})")
+
+
+def cmd_lookups(args):
+    CACHE.mkdir(parents=True, exist_ok=True)
+    con = connect(args.db)
+
+    oui: dict[str, str] = {}
+    if args.oui_file:
+        for f in args.oui_file:
+            rows = parse_oui(Path(f).expanduser())
+            oui.update(rows)
+            print(f"  {len(rows):>9,} OUI prefixes      {f}")
+    else:
+        for url, name in OUI_SOURCES:
+            try:
+                fetch(url, CACHE / name)
+                rows = parse_oui(CACHE / name)
+                oui.update(rows)
+                print(f"  {len(rows):>9,} OUI prefixes      {url}")
+                break
+            except Exception as e:  # noqa: BLE001
+                print(f"  couldn't fetch {url}: {e}")
+    if oui:
+        load_lookup(con, "oui", sorted(oui.items()), "{'prefix': 'VARCHAR', 'vendor': 'VARCHAR'}")
+        print(f"  {len(oui):>9,} OUI prefixes loaded in total")
+
+    bt: dict[int, str] = {}
+    if args.bt_file:
+        for f in args.bt_file:
+            rows = parse_bt(Path(f).expanduser())
+            bt.update(rows)
+            print(f"  {len(rows):>9,} Bluetooth company IDs  {f}")
+    else:
+        try:
+            fetch(BT_COMPANY_URL, CACHE / "company_identifiers.yaml")
+            rows = parse_bt(CACHE / "company_identifiers.yaml")
+            bt.update(rows)
+            print(f"  {len(rows):>9,} Bluetooth company IDs  {BT_COMPANY_URL}")
+        except Exception as e:  # noqa: BLE001
+            print(f"  couldn't fetch {BT_COMPANY_URL}: {e}")
+    if bt:
+        load_lookup(con, "bt_company", sorted(bt.items()), "{'id': 'INTEGER', 'name': 'VARCHAR'}")
+
+    print("Done.")
+    if has_networks(con):
+        auto_build(con, args)
+
+
+
+# --------------------------------------------------------------------------- signatures
+
+# Rules wd.py can match against wardrive data. Others (service UUIDs, manufacturer
+# data, probe requests) need fields that WiGLE-style logs don't carry; they are
+# stored but not matched.
+MATCHED_RULES = {
+    "OUI": "MAC prefix (any device)",
+    "BEACON": "MAC prefix (Wi-Fi access points)",
+    "CID": "Bluetooth company ID",
+    "NAME": "name contains",
+    "PFX": "name starts with",
+    "PAT": "name pattern (# = any one character)",
+    "EXACT": "name equals",
+    "REGEX": "name regular expression",
+    "SVC": "advertised 16-bit service UUID",
+    "UUID": "advertised 128-bit service UUID",
+    "SVCRANGE": "advertised service UUID in a range",
+}
+
+
+BT_BASE_UUID = "00001000800000805F9B34FB"
+
+
+def norm_svc(value) -> str | None:
+    """Service UUID -> 4 hex digits for SIG-base UUIDs, else 32 hex digits."""
+    v = re.sub(r"[^0-9A-Fa-f]", "", str(value).lower().removeprefix("0x")).upper()
+    if not v:
+        return None
+    if len(v) == 32 and v.endswith(BT_BASE_UUID) and v.startswith("0000"):
+        return v[4:8]
+    if len(v) <= 4:
+        return v.zfill(4)
+    if len(v) <= 8:
+        return v.zfill(8)
+    return v
+
+
+def norm_rule(rule: str, value: str, hex_cid: bool):
+    rule = rule.strip().upper()
+    value = str(value).strip()
+    if rule in ("SVC", "UUID"):
+        value = norm_svc(value)
+        return (rule, value) if value else None
+    if rule == "SVCRANGE":  # "lo-hi", decimal or 0x hex
+        try:
+            lo, hi = (int(x.strip(), 0) for x in value.split("-", 1))
+        except ValueError:
+            return None
+        return rule, f"{lo}-{hi}"
+    if rule in ("OUI", "BEACON", "PROBE"):
+        value = re.sub(r"[^0-9A-Fa-f]", "", value).upper()
+        if len(value) < 6:
+            return None
+    elif rule == "PAT":  # '#' = any one character; stored as a regex
+        value = re.escape(value).replace("\\#", ".").replace("#", ".")
+    elif rule == "CID":
+        try:
+            value = str(int(value, 16) if hex_cid and not value.lower().startswith("0x")
+                        else int(value, 0))
+        except ValueError:
+            return None
+    return rule, value
+
+
+def parse_signatures(path: Path, source: str, category: str | None):
+    """-> list of (source, family, category, rule, value, descr)."""
+    text = path.read_text(encoding="utf-8", errors="replace").lstrip("﻿")
+    out = []
+    if path.suffix.lower() == ".json":
+        data = json.loads(text)
+        lib = data.get("library") if isinstance(data, dict) else data
+        if not isinstance(lib, list):
+            raise ValueError("no 'library' list (expected OUI SPY's library.json)")
+        for fam in lib:
+            label = fam.get("label") or fam.get("key")
+            cat = (fam.get("meta") or {}).get("Category") or category or str(fam.get("key", "")).title()
+            for r in fam.get("rows", []):
+                n = norm_rule(r.get("t", ""), r.get("id", ""), hex_cid=True)
+                if n:
+                    out.append((source, label, cat, n[0], n[1], r.get("d")))
+        return out
+
+    recs = list(csv.DictReader(text.splitlines()))
+    if not recs:
+        return out
+    keys = {k.strip().lower(): k for k in recs[0]}
+    if "oui" in keys:  # e.g. nite-oui-collection: Vendor,OUI
+        vk = keys.get("vendor") or keys.get("name") or keys.get("family")
+        for rec in recs:
+            n = norm_rule("OUI", rec.get(keys["oui"], ""), hex_cid=False)
+            if n:
+                fam = (rec.get(vk) or "").strip() if vk else path.stem
+                out.append((source, fam or path.stem, category or path.stem, *n, None))
+    elif {"rule", "value"} <= set(keys):  # generic: rule,value,family[,category,descr]
+        for rec in recs:
+            n = norm_rule(rec.get(keys["rule"], ""), rec.get(keys["value"], ""), hex_cid=False)
+            if n:
+                fam = rec.get(keys.get("family", ""), "") or path.stem
+                cat = rec.get(keys.get("category", ""), "") or category or path.stem
+                out.append((source, fam, cat, *n, rec.get(keys.get("descr", "")) or None))
+    else:
+        raise ValueError("CSV needs an OUI column (with Vendor), or rule,value[,family,category,descr]")
+    return out
+
+
+def cmd_signatures(args):
+    con = connect(args.db)
+    if args.action == "add":
+        for f in args.files:
+            path = Path(f).expanduser()
+            source = args.source or path.stem
+            try:
+                rows = parse_signatures(path, source, args.category)
+            except (OSError, ValueError) as e:
+                print(f"  error reading {path}: {e}")
+                continue
+            con.execute("DELETE FROM signatures WHERE source = ?", [source])
+            if rows:
+                con.executemany("INSERT INTO signatures VALUES (?, ?, ?, ?, ?, ?)", rows)
+            usable = sum(r[3] in MATCHED_RULES for r in rows)
+            print(f"  {len(rows):>5} rules ({usable} matchable)  source '{source}'  {path}")
+        if has_networks(con):
+            auto_build(con, args)
+    elif args.action == "clear":
+        if args.source:
+            con.execute("DELETE FROM signatures WHERE source = ?", [args.source])
+        else:
+            con.execute("DELETE FROM signatures")
+        print("Cleared.")
+        if has_networks(con):
+            auto_build(con, args)
+    print_table(con, "signature sources", f"""
+        SELECT source, count(DISTINCT family) AS families, count(*) AS rules,
+               count(*) FILTER (WHERE rule IN ({",".join(sql_str(r) for r in MATCHED_RULES)})) AS matchable,
+               string_agg(DISTINCT rule, ' ' ORDER BY rule) AS rule_types
+        FROM signatures GROUP BY source ORDER BY source""")
+
+
+TAG_SQL = """
+CREATE OR REPLACE TABLE networks AS
+WITH n AS (
+    SELECT type, mac, ssid, mfgr_id,
+           upper(regexp_replace(mac, '[^0-9A-Fa-f]', '', 'g')) AS machex
+    FROM networks
+),
+g AS (SELECT DISTINCT family, category, rule, value FROM signatures),
+m AS (
+    SELECT n.type, n.mac, g.family, g.category FROM n JOIN g
+      ON g.rule IN ('OUI', 'BEACON') AND length(g.value) IN (6, 7, 9)
+     AND g.value = substr(n.machex, 1, length(g.value))
+     AND (g.rule = 'OUI' OR n.type = 'WIFI')
+    UNION ALL
+    SELECT n.type, n.mac, g.family, g.category FROM n JOIN g
+      ON g.rule = 'CID' AND n.mfgr_id = TRY_CAST(g.value AS INTEGER)
+    UNION ALL
+    SELECT n.type, n.mac, g.family, g.category FROM n JOIN g
+      ON n.ssid IS NOT NULL AND (
+            (g.rule = 'NAME' AND contains(lower(n.ssid), lower(g.value)))
+         OR (g.rule = 'PFX'  AND starts_with(lower(n.ssid), lower(g.value)))
+         OR (g.rule = 'PAT'  AND regexp_full_match(n.ssid, g.value))
+         OR (g.rule = 'EXACT' AND lower(n.ssid) = lower(g.value))
+         OR (g.rule = 'REGEX' AND regexp_full_match(n.ssid, g.value)))
+    UNION ALL
+    SELECT n.type, n.mac, g.family, g.category
+    FROM n JOIN device_svc d ON d.type = n.type AND d.mac = n.mac
+    JOIN g ON (g.rule IN ('SVC', 'UUID') AND g.value = d.svc)
+           OR (g.rule = 'SVCRANGE' AND d.svc16 BETWEEN
+                   TRY_CAST(split_part(g.value, '-', 1) AS INTEGER) AND
+                   TRY_CAST(split_part(g.value, '-', 2) AS INTEGER))
+),
+m1 AS (  -- one tag per family, whatever its capitalisation in each list
+    SELECT type, mac, max(family) AS family, max(category) AS category
+    FROM m GROUP BY type, mac, lower(family)
+),
+t AS (
+    SELECT type, mac,
+           list(DISTINCT family ORDER BY family)     AS tags,
+           list(DISTINCT category ORDER BY category) FILTER (WHERE category IS NOT NULL) AS tag_categories
+    FROM m1 GROUP BY type, mac
+)
+SELECT nw.*, t.tags, t.tag_categories
+FROM networks nw LEFT JOIN t ON t.type = nw.type AND t.mac = nw.mac
+"""
+
+# --------------------------------------------------------------------------- update-lists
+
+LISTS = CACHE / "lists"
+UA = "wd.py (personal wardrive analysis)"
+IEEE_FILES = [
+    ("IEEE MA-L (oui.csv)", "https://standards-oui.ieee.org/oui/oui.csv", "ieee-oui.csv"),
+    ("IEEE MA-M (mam.csv)", "https://standards-oui.ieee.org/oui28/mam.csv", "ieee-mam.csv"),
+    ("IEEE MA-S (oui36.csv)", "https://standards-oui.ieee.org/oui36/oui36.csv", "ieee-oui36.csv"),
+]
+SIG_BASE = "https://bitbucket.org/bluetooth-SIG/public/raw/main/assigned_numbers/"
+BT_UUID_FILES = [SIG_BASE + "uuids/service_uuids.yaml", SIG_BASE + "uuids/member_uuids.yaml"]
+OUISPY_APP_REPO = "colonelpanichacks/oui-spy-recon-app"
+APK_LIBRARY = "assets/flutter_assets/assets/library.json"
+OUI_RE = re.compile(r"^\s*([0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){2})\s*$")
+
+
+def fetch_bytes(url: str, timeout: int = 120) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+
+def repo_files(repo: str, want) -> dict[str, str]:
+    """Text files from a GitHub repo's default branch, read from its tarball
+    in memory (nothing is extracted to disk). want(path) picks the files."""
+    data = fetch_bytes(f"https://codeload.github.com/{repo}/tar.gz/HEAD")
+    out = {}
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
+        for m in tf.getmembers():
+            if not m.isfile():
+                continue
+            rel = m.name.split("/", 1)[1] if "/" in m.name else m.name
+            if want(rel):
+                out[rel] = tf.extractfile(m).read().decode("utf-8", errors="replace")
+    return out
+
+
+def md_code_block_ouis(text: str) -> list[str]:
+    """OUIs listed one per line inside ``` fenced blocks of a Markdown file."""
+    ouis, inside = [], False
+    for line in text.splitlines():
+        if line.strip().startswith("```"):
+            inside = not inside
+            continue
+        m = OUI_RE.match(line) if inside else None
+        if m:
+            ouis.append(m.group(1))
+    return ouis
+
+
+DROP_WORDS = re.compile(r"removed|nope|false positive|disputed|\bweak\b", re.I)
+SOFT_WORDS = re.compile(r"possible|verifying|testing|\blow\b|plausible|unsure|conflict", re.I)
+
+
+def md_table_ouis(text: str) -> dict[str, tuple[bool, str]]:
+    """OUIs from Markdown table rows -> {oui: (confirmed, notes)}. Rows marked
+    removed / false positive / weak are dropped; tentative ones are unconfirmed.
+    A prefix listed more than once keeps its most confident entry."""
+    out: dict[str, tuple[bool, str]] = {}
+    for line in text.splitlines():
+        m = re.match(r"^\s*\|\s*`([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){2})`\s*\|(.*)$", line)
+        if not m:
+            continue
+        notes = " ".join(c.strip() for c in m.group(2).split("|") if c.strip())
+        key = m.group(1).lower()
+        if DROP_WORDS.search(notes):
+            if key in out and not out[key][0]:
+                del out[key]  # a removal outranks a tentative listing, not a confirmed one
+            continue
+        confirmed = not SOFT_WORDS.search(notes)
+        if key not in out or (confirmed and not out[key][0]):
+            out[key] = (confirmed, notes or "tested")
+    return out
+
+
+def md_section(text: str, heading: str) -> str:
+    """Body of a '### heading' section, up to the next heading or rule."""
+    m = re.search(rf"^#+\s*{re.escape(heading)}\s*$(.*?)(?=^#+\s|^---\s*$|\Z)",
+                  text, re.M | re.S | re.I)
+    return m.group(1) if m else ""
+
+
+def py_constants(text: str) -> dict:
+    """Module-level literal constants from Python source, read with ast (never run).
+    re.compile("...") becomes ("regex", "...")."""
+    def lit(node):
+        if (isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "compile"
+                and node.args):
+            return ("regex", ast.literal_eval(node.args[0]))
+        if isinstance(node, (ast.Tuple, ast.List)):
+            return [lit(e) for e in node.elts]
+        return ast.literal_eval(node)
+    out = {}
+    for node in ast.parse(text).body:
+        if (isinstance(node, ast.Assign) and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)):
+            try:
+                out[node.targets[0].id] = lit(node.value)
+            except (ValueError, TypeError, SyntaxError):
+                pass
+    return out
+
+
+def rule_rows(source, family, category, items):
+    """items: [(rule, value, descr)] -> normalised signature rows."""
+    rows = []
+    for rule, value, descr in items:
+        n = norm_rule(rule, value, hex_cid=False)
+        if n:
+            rows.append((source, family, category, n[0], n[1], descr))
+    return rows
+
+
+def src_nite() -> dict[str, list]:
+    files = repo_files("nitekry/nite-oui-collection",
+                       lambda r: r.startswith("groups/") and r.lower().endswith((".csv", ".md")))
+    out: dict[str, list] = {}
+    for rel, text in sorted(files.items()):
+        group = rel.split("/")[1] if rel.count("/") >= 2 else "misc"
+        category = {"le": "Law enforcement", "privacy_invaders": "Privacy invaders",
+                    "flockers": "ALPR"}.get(group, group.replace("_", " ").capitalize())
+        if rel.lower().endswith(".csv"):
+            recs = list(csv.DictReader(text.lstrip("﻿").splitlines()))
+            keys = {k.strip().lower(): k for k in (recs[0] if recs else {})}
+            if "oui" not in keys:
+                continue
+            vk = keys.get("vendor") or keys.get("name")
+            for rec in recs:
+                fam = (rec.get(vk) or "").strip() if vk else Path(rel).stem
+                out.setdefault(f"nite:{group}", []).extend(rule_rows(
+                    f"nite:{group}", fam or Path(rel).stem, category,
+                    [("OUI", rec.get(keys["oui"], ""), Path(rel).name)]))
+        elif group == "flockers":
+            # Only tables of tested prefixes. flock.md's code-block list is a large,
+            # untested WiGLE scrape that would tag many ordinary devices.
+            for o, (confirmed, notes) in md_table_ouis(text).items():
+                fam = "Flock Safety" if confirmed else "Flock Safety (unconfirmed)"
+                out.setdefault("nite:flockers", []).extend(rule_rows(
+                    "nite:flockers", fam, "ALPR", [("OUI", o, f"{Path(rel).name}: {notes}")]))
+    return out
+
+
+def src_flock_you() -> dict[str, list]:
+    files = repo_files("colonelpanichacks/flock-you", lambda r: r in (
+        "datasets/NitekryDPaul_wifi_ouis.md", "datasets/firmware_derived_signatures.md",
+        "api/flockyou_ble.py"))
+    rows = []
+    if t := files.get("datasets/NitekryDPaul_wifi_ouis.md"):
+        rows += rule_rows("flock-you", "Flock Safety", "ALPR",
+                          [("OUI", o, "community OUI list") for o in md_code_block_ouis(t)])
+    if t := files.get("datasets/firmware_derived_signatures.md"):
+        # Only the vendor's own OUI: the generic Qualcomm default MAC would match
+        # far more than Flock cameras.
+        for oui, vendor in re.findall(r"\|\s*`([0-9a-fA-F:]{8})`\s*\|\s*([^|]+?)\s*\|",
+                                      md_section(t, "OUIs")):
+            if "flock" in vendor.lower():
+                rows += rule_rows("flock-you", "Flock Safety", "ALPR",
+                                  [("BEACON", oui, "firmware-derived: Flock's own OUI")])
+        for pat in re.findall(r"\|\s*`([^`]+)`\s*\|", md_section(t, "SSID patterns")):
+            if re.search(r"X{2,}", pat):
+                rows += rule_rows("flock-you", "Flock Safety", "ALPR",
+                                  [("PAT", re.sub(r"X", "#", pat), "firmware-derived SoftAP SSID")])
+            elif re.fullmatch(r"[\w-]+", pat):
+                rows += rule_rows("flock-you", "Flock Safety", "ALPR",
+                                  [("EXACT", pat, "firmware-derived SSID")])
+    if t := files.get("api/flockyou_ble.py"):
+        c = py_constants(t)
+        fam_pen = "Flock Safety (Penguin battery)"
+        for item in c.get("BLE_COMPLETE_NAME_PATTERNS") or []:
+            if isinstance(item, tuple) and item[0] == "regex":
+                rows += rule_rows("flock-you", fam_pen, "ALPR",
+                                  [("REGEX", item[1].lstrip("^").rstrip("$"), "BLE name")])
+            elif isinstance(item, str):
+                rows += rule_rows("flock-you", fam_pen, "ALPR", [("EXACT", item, "BLE name")])
+        for cid, descr in (c.get("BLE_MFG_COMPANY_IDS") or {}).items():
+            rows += rule_rows("flock-you", fam_pen, "ALPR", [("CID", str(cid), descr)])
+        if u := c.get("FLOCK_ACCESSORY_GATT_SERVICE_UUID"):
+            rows += rule_rows("flock-you", "Flock Safety", "ALPR",
+                              [("UUID", u, "Flock accessory GATT service")])
+        rng = c.get("RAVEN_GATT_SERVICE_RANGE")
+        if isinstance(rng, (list, tuple)) and len(rng) == 2:
+            rows += rule_rows("flock-you", "Raven (ShotSpotter)", "Gunshot detection",
+                              [("SVCRANGE", f"{rng[0]}-{rng[1]}", "Raven GATT services")])
+        # CLASSIC_BT_DEVICE_NAMES ("Android", ...) is deliberately not used: far too generic.
+    return {"flock-you": rows}
+
+
+def src_ouispy_library(local_apk: str | None, skip_apk: bool) -> dict[str, list]:
+    LISTS.mkdir(parents=True, exist_ok=True)
+    if local_apk:
+        with zipfile.ZipFile(Path(local_apk).expanduser()) as z:
+            lib = LISTS / "oui-spy-library-local.json"
+            lib.write_bytes(z.read(APK_LIBRARY))
+    else:
+        rel = json.loads(fetch_bytes(f"https://api.github.com/repos/{OUISPY_APP_REPO}/releases/latest"))
+        tag = re.sub(r"[^\w.+-]", "_", rel.get("tag_name") or "latest")
+        lib = LISTS / f"oui-spy-library-{tag}.json"
+        if not lib.exists():
+            if skip_apk:
+                raise RuntimeError(f"new release {tag}; skipped (--skip-apk)")
+            asset = next((a for a in rel.get("assets", []) if a["name"].lower().endswith(".apk")), None)
+            if not asset:
+                raise RuntimeError(f"no APK in release {tag}")
+            print(f"    downloading {asset['name']} ({asset.get('size', 0) / 1e6:.0f} MB) "
+                  "for its signature library...")
+            apk = LISTS / "oui-spy.apk"
+            req = urllib.request.Request(asset["browser_download_url"], headers={"User-Agent": UA})
+            with urllib.request.urlopen(req, timeout=600) as r, open(apk, "wb") as f:
+                while chunk := r.read(1 << 20):
+                    f.write(chunk)
+            try:
+                with zipfile.ZipFile(apk) as z:
+                    lib.write_bytes(z.read(APK_LIBRARY))
+            finally:
+                apk.unlink(missing_ok=True)
+    return {"oui-spy-library": parse_signatures(lib, "oui-spy-library", None)}
+
+
+def replace_signatures(con, source: str, rows: list) -> None:
+    con.execute("DELETE FROM signatures WHERE source = ?", [source])
+    if rows:
+        con.executemany("INSERT INTO signatures VALUES (?, ?, ?, ?, ?, ?)", sorted(set(rows)))
+
+
+def cmd_update_lists(args):
+    con = connect(args.db)
+    LISTS.mkdir(parents=True, exist_ok=True)
+    only = {x.strip() for x in args.only.split(",")} if args.only else None
+    want = lambda name: only is None or name in only  # noqa: E731
+    report = []
+
+    def attempt(label, fn):
+        try:
+            return fn()
+        except Exception as e:  # noqa: BLE001 - one source failing must not stop the rest
+            report.append((label, "FAILED (kept previous data)", f"{type(e).__name__}: {e}"[:70]))
+            return None
+
+    # Vendor names: Wireshark manuf first, IEEE registries on top (full, official names).
+    if want("vendors"):
+        oui: dict[str, str] = {}
+        for label, url, name in [("Wireshark manuf", OUI_SOURCES[0][0], "manuf")] + IEEE_FILES:
+            def get(url=url, name=name):
+                (LISTS / name).write_bytes(fetch_bytes(url))
+                return parse_oui(LISTS / name)
+            rows = attempt(label, get)
+            if rows:
+                oui.update(rows)
+                report.append((label, "ok", f"{len(rows):,} prefixes"))
+        if oui:
+            load_lookup(con, "oui", sorted(oui.items()), "{'prefix': 'VARCHAR', 'vendor': 'VARCHAR'}")
+
+    if want("bluetooth"):
+        def get_cids():
+            (LISTS / "company_identifiers.yaml").write_bytes(fetch_bytes(BT_COMPANY_URL))
+            return parse_bt(LISTS / "company_identifiers.yaml")
+        if rows := attempt("Bluetooth SIG company IDs", get_cids):
+            load_lookup(con, "bt_company", rows, "{'id': 'INTEGER', 'name': 'VARCHAR'}")
+            report.append(("Bluetooth SIG company IDs", "ok", f"{len(rows):,} IDs"))
+        uuids: dict[int, str] = {}
+        for url in BT_UUID_FILES:
+            label = "Bluetooth SIG " + url.rsplit("/", 1)[1]
+            text = attempt(label, lambda url=url: fetch_bytes(url).decode("utf-8", "replace"))
+            if text:
+                found = {int(u, 16): n.strip().strip("'\"") for u, n in re.findall(
+                    r"uuid:\s*0x([0-9A-Fa-f]+)\s*\n\s*name:\s*(.+)", text)}
+                uuids.update(found)
+                report.append((label, "ok", f"{len(found):,} UUIDs"))
+        if uuids:
+            load_lookup(con, "bt_uuid", sorted(uuids.items()), "{'uuid16': 'INTEGER', 'name': 'VARCHAR'}")
+
+    sig_sources = [("nite", "nite-oui-collection", src_nite),
+                   ("flock-you", "flock-you", src_flock_you),
+                   ("oui-spy", "OUI SPY app library",
+                    lambda: src_ouispy_library(args.apk, args.skip_apk))]
+    for key, label, fn in sig_sources:
+        if not want(key):
+            continue
+        result = attempt(label, fn)
+        for source, rows in (result or {}).items():
+            if rows:
+                replace_signatures(con, source, rows)
+                report.append((f"{label} [{source}]", "ok", f"{len(rows):,} rules"))
+            else:
+                report.append((f"{label} [{source}]", "EMPTY (kept previous data)",
+                               "format may have changed"))
+
+    print("\n== update-lists ==")
+    w = max(len(r[0]) for r in report) if report else 10
+    for label, status, detail in report:
+        print(f"  {label.ljust(w)}  {status:<28} {detail}")
+    if has_networks(con):
+        auto_build(con, args)
+
+
+# --------------------------------------------------------------------------- build
+
+BUILD_DEFAULTS = {"max_accuracy": 50.0, "rssi_window": 15.0}
+
+
+def build_settings(con) -> dict:
+    """The settings of the last explicit `build`, so automatic rebuilds keep them."""
+    out = dict(BUILD_DEFAULTS)
+    for name, value in con.execute("SELECT name, value FROM saved WHERE kind = 'setting'").fetchall():
+        if name in out:
+            try:
+                out[name] = float(value)
+            except ValueError:
+                pass
+    return out
+
+
+def do_build(con, max_accuracy: float, rssi_window: float) -> None:
+    locate_by_route(con)
+    con.execute(BUILD_SQL.format(max_acc=float(max_accuracy), window=float(rssi_window),
+                                 security=SECURITY_CASE, band=BAND_CASE, cod=COD_CASE))
+    con.execute(TAG_SQL)
+    locate_ray_alerts(con)
+    print_table(con, "networks built", """
+        SELECT type, count(*) AS devices, count(est_lat) AS located,
+               count(vendor) AS with_vendor, count(tags) AS tagged
+        FROM networks GROUP BY type ORDER BY devices DESC""")
+    if not con.execute("SELECT count(*) FROM oui").fetchone()[0]:
+        print("\n(No OUI data loaded, so vendor is empty. Run `python wd.py lookups` once.)")
+
+
+def auto_build(con, args, reason: str = "") -> None:
+    """Rebuild `networks` after something changed it, unless --no-build was given."""
+    if getattr(args, "no_build", False):
+        print(f"\n{reason + ' ' if reason else ''}Skipped building (--no-build). Run: python wd.py build")
+        return
+    if not con.execute("SELECT count(*) FROM sightings").fetchone()[0]:
+        if has_networks(con):
+            con.execute("DROP TABLE networks")
+        return
+    print()
+    do_build(con, **build_settings(con))
+
+
+def cmd_build(args):
+    con = connect(args.db)
+    n = con.execute("SELECT count(*) FROM sightings").fetchone()[0]
+    if not n:
+        sys.exit("No sightings yet. Run:  python wd.py ingest <files or folder>")
+    for name, value in (("max_accuracy", args.max_accuracy), ("rssi_window", args.rssi_window)):
+        con.execute("INSERT OR REPLACE INTO saved VALUES ('setting', ?, ?)", [name, str(float(value))])
+    do_build(con, args.max_accuracy, args.rssi_window)
+
+
+# --------------------------------------------------------------------------- filter terms
+
+SEC_WORDS = {"open": "Open", "wep": "WEP", "wpa": "WPA (legacy)", "wpa1": "WPA (legacy)",
+             "wpa2": "WPA2-Personal", "wpa3": "WPA3-Personal", "transition": "WPA2/WPA3 transition",
+             "mixed": "WPA2/WPA3 transition", "owe": "OWE (Enhanced Open)",
+             "ent": "Enterprise", "enterprise": "Enterprise", "eap": "Enterprise", "unknown": "Unknown"}
+BAND_WORDS = {"2": "2.4 GHz", "2.4": "2.4 GHz", "24": "2.4 GHz", "5": "5 GHz", "6": "6 GHz"}
+
+# name: (SQL expression, kind, help). Kinds: text, num, date, list, enum.
+FIELDS = {
+    "type":    ("type", "enum", "wifi, ble or bt"),
+    "ssid":    ("ssid", "text", "network or device name"),
+    "sec":     ("security", "sec", "open wep wpa wpa2 wpa3 transition owe ent unknown"),
+    "band":    ("band", "band", "2.4, 5 or 6"),
+    "ch":      ("channel", "num", "channel number"),
+    "vendor":  ("coalesce(vendor, bt_company)", "text", "maker (OUI vendor, or Bluetooth company)"),
+    "rssi":    ("best_rssi", "num", "strongest signal in dBm (-40 is close, -90 is far)"),
+    "seen":    ("n_sightings", "num", "number of sightings"),
+    "days":    ("n_days", "num", "number of different days seen"),
+    "first":   ("first_seen", "date", "first seen: 2026-12-01, today, 7d, 2w, 3m"),
+    "last":    ("last_seen", "date", "last seen (same formats)"),
+    "tag":     ("tags", "list", "signature tag, e.g. flock, axon"),
+    "session": ("sessions", "list", "OUI SPY wardrive ID, e.g. L34"),
+    "node":    ("nodes", "list", "board that heard it, e.g. FB98EC"),
+    "class":   ("device_class", "text", "Bluetooth device class, e.g. phone, watch, hid, audio, car"),
+    "mac":     ("mac", "text", "address, or part of one"),
+    "cid":     ("mfgr_id", "num", "Bluetooth company ID (decimal or 0x hex)"),
+    "svc":     (None, "svc", "advertised Bluetooth service UUID, e.g. fffa"),
+    "near":    (None, "near", "LAT,LON,METRES or PLACE,METRES (see `save place`)"),
+}
+ALIASES = {"appearance": "class", "name": "ssid", "security": "sec", "channel": "ch", "maker": "vendor",
+           "sightings": "seen", "tags": "tag", "wardrive": "session", "company": "cid"}
+FLAGS = {
+    "wps":     ("wps", "advertises WPS"),
+    "tkip":    ("tkip_only", "TKIP only (no CCMP)"),
+    "hidden":  ("(type = 'WIFI' AND ssid IS NULL)", "Wi-Fi with no SSID"),
+    "random":  ("coalesce(random_addr, FALSE)",
+                "random address (Wi-Fi: locally administered; Bluetooth: OUI SPY's flag)"),
+    "tagged":  ("tags IS NOT NULL", "matches any signature"),
+    "located": ("est_lat IS NOT NULL", "has a location estimate"),
+    "wifi":    ("type = 'WIFI'", "Wi-Fi only"),
+    "ble":     ("type IN ('BLE', 'BT')", "Bluetooth only"),
+}
+TERM_RE = re.compile(r"^(?P<f>[a-z_.0-9]+)(?P<op>=|~)(?P<v>.*)$", re.I)
+
+
+def saved_get(con, kind: str, name: str):
+    r = con.execute("SELECT value FROM saved WHERE kind = ? AND name = ?", [kind, name]).fetchone()
+    return r[0] if r else None
+
+
+def rel_date(v: str) -> str:
+    v = v.strip().lower()
+    if v in ("today", "now"):
+        return "current_date"
+    if v == "yesterday":
+        return "current_date - INTERVAL 1 DAY"
+    m = re.fullmatch(r"(\d+)([dwmy])", v)
+    if m:
+        unit = {"d": "DAY", "w": "WEEK", "m": "MONTH", "y": "YEAR"}[m.group(2)]
+        return f"current_date - INTERVAL {int(m.group(1))} {unit}"
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", v):
+        return f"DATE {sql_str(v)}"
+    raise ValueError(f"not a date: {v!r} (use 2026-12-01, today, yesterday, 7d, 2w, 3m, 1y)")
+
+
+def range_sql(expr: str, value: str, conv) -> str:
+    """'a..b', 'a..', '..b', or 'a,b,c' (any of) -> SQL condition."""
+    if ".." in value:
+        lo, hi = value.split("..", 1)
+        parts = []
+        if lo.strip():
+            parts.append(f"{expr} >= {conv(lo)}")
+        if hi.strip():
+            parts.append(f"{expr} <= {conv(hi)}")
+        return "(" + " AND ".join(parts or ["TRUE"]) + ")"
+    vals = [conv(v) for v in value.split(",") if v.strip()]
+    return f"{expr} IN ({', '.join(vals)})"
+
+
+def num(v: str) -> str:
+    return str(int(v.strip(), 0)) if re.fullmatch(r"\s*-?(0x[0-9a-f]+|\d+)\s*", v, re.I) \
+        else str(float(v))
+
+
+def parse_near(con, parts) -> tuple[float, float, float]:
+    if parts and not re.fullmatch(r"-?\d+(\.\d+)?", parts[0]):
+        place = saved_get(con, "place", parts[0])
+        if not place:
+            raise ValueError(f"no saved place {parts[0]!r} (add one: wd.py save place NAME LAT,LON)")
+        parts = place.split(",") + list(parts[1:])
+    if len(parts) not in (2, 3):
+        raise ValueError("near= takes LAT,LON[,METRES] or PLACE[,METRES]")
+    return float(parts[0]), float(parts[1]), float(parts[2]) if len(parts) == 3 else 500.0
+
+
+def term_sql(con, term: str, depth: int = 0) -> str:
+    low = term.lower()
+    if low in FLAGS:
+        return FLAGS[low][0]
+    m = TERM_RE.match(term)
+    if not m:
+        raise ValueError(f"don't understand {term!r}")
+    f, op, v = m.group("f").lower(), m.group("op"), m.group("v")
+    f = ALIASES.get(f, f)
+    if f not in FIELDS:
+        raise ValueError(f"unknown field {f!r} in {term!r}")
+    expr, kind, _ = FIELDS[f]
+    vals = [x.strip() for x in v.split(",") if x.strip()]
+    if not vals and kind != "near":
+        raise ValueError(f"no value in {term!r}")
+
+    if kind in ("text", "enum"):
+        if op == "~":
+            return "(" + " OR ".join(f"{expr} ILIKE {sql_str('%' + x + '%')}" for x in vals) + ")"
+        return f"lower({expr}) IN ({', '.join(sql_str(x.lower()) for x in vals)})"
+    if kind == "sec":
+        if op == "~":
+            return "(" + " OR ".join(f"security ILIKE {sql_str('%' + x + '%')}" for x in vals) + ")"
+        unknown = [x for x in vals if x.lower() not in SEC_WORDS]
+        if unknown:
+            raise ValueError(f"sec= takes {', '.join(sorted(set(SEC_WORDS)))}; not {unknown[0]!r}")
+        return f"security IN ({', '.join(sql_str(SEC_WORDS[x.lower()]) for x in vals)})"
+    if kind == "band":
+        bad = [x for x in vals if x.lower().removesuffix('ghz') not in BAND_WORDS]
+        if bad:
+            raise ValueError(f"band= takes 2.4, 5 or 6; not {bad[0]!r}")
+        return f"band IN ({', '.join(sql_str(BAND_WORDS[x.lower().removesuffix('ghz')]) for x in vals)})"
+    if kind == "num":
+        try:
+            return range_sql(expr, v, num)
+        except ValueError:
+            raise ValueError(f"{f}= needs numbers: {f}=LOW..HIGH, {f}=LOW.., {f}=..HIGH "
+                             f"or {f}=A,B,C") from None
+    if kind == "date":
+        return range_sql(f"CAST({expr} AS DATE)", v, rel_date)
+    if kind == "list":
+        joined = f"('|' || lower(array_to_string({expr}, '|')) || '|')"
+        if op == "~":
+            return "(" + " OR ".join(f"{joined} LIKE {sql_str('%' + x.lower() + '%')}" for x in vals) + ")"
+        return "(" + " OR ".join(f"{joined} LIKE {sql_str('%|' + x.lower() + '|%')}" for x in vals) + ")"
+    if kind == "svc":
+        svcs = [norm_svc(x) for x in vals]
+        return ("EXISTS (SELECT 1 FROM device_svc d WHERE d.type = networks.type "
+                f"AND d.mac = networks.mac AND d.svc IN ({', '.join(sql_str(s) for s in svcs if s)}))")
+    if kind == "near":
+        lat, lon, radius = parse_near(con, vals)
+        return (f"(6371000 * 2 * asin(sqrt(pow(sin(radians(est_lat - {lat}) / 2), 2) + "
+                f"cos(radians({lat})) * cos(radians(est_lat)) * "
+                f"pow(sin(radians(est_lon - {lon}) / 2), 2))) <= {radius})")
+    raise ValueError(f"can't filter on {f!r}")
+
+
+def terms_sql(con, terms, depth: int = 0, zones: list | None = None) -> str:
+    """Filter words -> SQL. 'not' (or a leading !) negates the next word; @name expands
+    a saved filter. Words are ANDed together."""
+    if depth > 5:
+        raise ValueError("saved filters nest too deeply")
+    out, negate = [], False
+    for t in terms:
+        if t.lower() == "not":
+            negate = not negate
+            continue
+        if t.startswith("!") and len(t) > 1:
+            t, negate = t[1:], not negate
+        if t.startswith("@"):
+            saved = saved_get(con, "filter", t[1:])
+            if saved is None:
+                raise ValueError(f"no saved filter {t!r} (see: wd.py save list)")
+            cond = terms_sql(con, shlex.split(saved), depth + 1, zones)
+        else:
+            cond = term_sql(con, t)
+            m = TERM_RE.match(t)
+            if zones is not None and m and ALIASES.get(m.group("f").lower(), m.group("f").lower()) == "near":
+                zones.append(("out" if negate else "in",
+                              *parse_near(con, [x.strip() for x in m.group("v").split(",") if x.strip()])))
+        if negate:
+            # A device with no location is never treated as "not near" a place, so
+            # `not near=home` can't leak points around home on a shared map.
+            cond = (f"NOT coalesce({cond}, TRUE)" if t.lower().startswith("near")
+                    else f"NOT coalesce({cond}, FALSE)")
+        out.append(f"({cond})")
+        negate = False
+    if negate:
+        raise ValueError("'not' at the end, with nothing to negate")
+    return " AND ".join(out) if out else "TRUE"
+
+
+def cmd_fields(args):
+    print("Filter words for report, map and export (combine freely; all must match):\n")
+    print("  field=value       exact (any of a,b,c)      field~text   contains")
+    print("  field=lo..hi      range (lo.. or ..hi)      not WORD     negate the next word")
+    print("  @name             a saved filter            (wd.py save filter NAME WORDS...)\n")
+    w = max(len(k) for k in FIELDS)
+    for k, (_, kind, h) in FIELDS.items():
+        al = [a for a, t in ALIASES.items() if t == k]
+        print(f"  {k.ljust(w)}  {h}" + (f"   (also: {', '.join(al)})" if al else ""))
+    print("\nFlags (on their own):")
+    for k, (_, h) in FLAGS.items():
+        print(f"  {k.ljust(w)}  {h}")
+    print("""
+Examples:
+  wd.py report tag~flock                       anything tagged Flock
+  wd.py map sec=open,wep band=2.4 --serve      weak or no encryption on 2.4 GHz
+  wd.py report ble rssi=-65.. days=2..         close Bluetooth devices seen on 2+ days
+  wd.py map first=7d.. --serve                 new in the last week
+  wd.py export not near=home,300 -o share.geojson
+  wd.py report vendor~espressif not random""")
+
+
+def cmd_save(args):
+    con = connect(args.db)
+    if args.what in ("filter", "place"):
+        if not args.name or not args.value:
+            sys.exit(f"usage: wd.py save {args.what} NAME " +
+                     ("WORDS..." if args.what == "filter" else "LAT,LON"))
+        value = " ".join(shlex.quote(v) for v in args.value)
+        if args.what == "filter":
+            try:
+                terms_sql(con, args.value)  # check it parses before saving
+            except ValueError as e:
+                sys.exit(f"Not saved: {e}\nSee: python wd.py fields")
+        else:
+            parts = [p.strip() for p in "".join(args.value).split(",")]
+            if len(parts) != 2:
+                sys.exit("a place is LAT,LON, e.g. 51.5007,-0.1246")
+            float(parts[0]), float(parts[1])
+            value = f"{parts[0]},{parts[1]}"
+        con.execute("INSERT OR REPLACE INTO saved VALUES (?, ?, ?)", [args.what, args.name, value])
+        print(f"Saved {args.what} '{args.name}': {value}")
+    elif args.what == "rm":
+        con.execute("DELETE FROM saved WHERE name = ? AND kind <> 'setting'", [args.name])
+        print(f"Removed '{args.name}'.")
+    print_table(con, "saved", "SELECT kind, name, value FROM saved WHERE kind <> 'setting' ORDER BY kind, name")
+
+
+# --------------------------------------------------------------------------- report
+
+def cmd_report(args):
+    con = connect(args.db)
+    require_networks(con)
+    top = int(args.top)
+    where = filter_sql(args, con)
+    # Every section reads these views, so the whole report follows the filters.
+    con.execute(f"CREATE OR REPLACE TEMP VIEW nets AS SELECT * FROM networks WHERE {where}")
+    con.execute("""CREATE OR REPLACE TEMP VIEW sights AS
+                   SELECT s.* FROM sightings s SEMI JOIN nets n ON n.mac = s.mac AND n.type = s.type""")
+    if where != "TRUE":
+        n = con.execute("SELECT count(*) FROM nets").fetchone()[0]
+        print(f"Filtered to {n:,} devices: {describe_filters(args)}")
+    pct = "round(100.0 * count(*) / sum(count(*)) OVER (), 1) AS pct"
+    bt_types = "('BLE', 'BT')"
+
+    print_table(con, "Overview", """
+        SELECT type, count(*) AS devices, sum(n_sightings) AS sightings,
+               count(est_lat) AS located,
+               CAST(min(first_seen) AS DATE) AS first, CAST(max(last_seen) AS DATE) AS last
+        FROM nets GROUP BY type ORDER BY devices DESC""")
+    print_table(con, "Logs imported", """
+        SELECT count(*) AS files, sum(n_rows) AS rows,
+               string_agg(DISTINCT coalesce(model, '?'), ', ') AS devices
+        FROM files""")
+
+    print_table(con, "Wi-Fi security", f"""
+        SELECT security, count(*) AS networks, {pct}
+        FROM nets WHERE type = 'WIFI' GROUP BY 1 ORDER BY networks DESC""")
+    print_table(con, "Wi-Fi legacy / notable configs", """
+        SELECT count(*) FILTER (WHERE security = 'Open')                 AS open,
+               count(*) FILTER (WHERE security = 'WEP')                  AS wep,
+               count(*) FILTER (WHERE tkip_only)                         AS tkip_only,
+               count(*) FILTER (WHERE wps)                               AS wps_advertised,
+               count(*) FILTER (WHERE security = 'WPA2/WPA3 transition') AS wpa3_transition,
+               count(*) FILTER (WHERE ssid IS NULL)                      AS hidden_ssid
+        FROM nets WHERE type = 'WIFI'""")
+    print_table(con, "Wi-Fi bands", f"""
+        SELECT coalesce(band, 'unknown') AS band, count(*) AS networks, {pct}
+        FROM nets WHERE type = 'WIFI' GROUP BY 1 ORDER BY networks DESC""")
+    print_table(con, "2.4 GHz channels", f"""
+        SELECT channel, count(*) AS networks, {pct}
+        FROM nets WHERE type = 'WIFI' AND band = '2.4 GHz' GROUP BY 1 ORDER BY channel""")
+    print_table(con, "Top 5 GHz channels", f"""
+        SELECT channel, count(*) AS networks, {pct}
+        FROM nets WHERE type = 'WIFI' AND band = '5 GHz'
+        GROUP BY 1 ORDER BY networks DESC LIMIT {top}""")
+    print_table(con, "Locally administered BSSIDs (virtual APs, hotspots, mesh)", f"""
+        SELECT locally_administered, count(*) AS networks, {pct}
+        FROM nets WHERE type = 'WIFI' GROUP BY 1 ORDER BY 1""")
+    print_table(con, f"Top {top} Wi-Fi vendors (globally unique BSSIDs)", f"""
+        SELECT coalesce(vendor, '(unknown)') AS vendor, count(*) AS networks, {pct}
+        FROM nets WHERE type = 'WIFI' AND NOT locally_administered
+        GROUP BY 1 ORDER BY networks DESC LIMIT {top}""")
+    print_table(con, f"Top {top} SSIDs by BSSID count", f"""
+        SELECT ssid, count(*) AS bssids, mode(security) AS security
+        FROM nets WHERE type = 'WIFI' AND ssid IS NOT NULL
+        GROUP BY 1 ORDER BY bssids DESC LIMIT {top}""")
+
+    if con.execute(f"SELECT count(*) FROM nets WHERE type IN {bt_types}").fetchone()[0]:
+        print_table(con, f"Top {top} Bluetooth manufacturers (advertised company ID)", f"""
+            SELECT coalesce(bt_company, 'ID ' || mfgr_id, '(none advertised)') AS manufacturer,
+                   count(*) AS devices, {pct}
+            FROM nets WHERE type IN {bt_types}
+            GROUP BY 1 ORDER BY devices DESC LIMIT {top}""")
+        print_table(con, "Bluetooth address types", f"""
+            SELECT CASE random_addr WHEN TRUE THEN 'random (rotates)' WHEN FALSE THEN 'fixed'
+                   ELSE 'unknown (not from OUI SPY)' END AS address, count(*) AS devices, {pct}
+            FROM nets WHERE type IN {bt_types} GROUP BY 1 ORDER BY devices DESC""")
+        print_table(con, f"Top {top} Bluetooth device classes (advertised appearance)", f"""
+            SELECT coalesce(device_class, '(not advertised)') AS class, count(*) AS devices, {pct}
+            FROM nets WHERE type IN {bt_types} GROUP BY 1 ORDER BY devices DESC LIMIT {top}""")
+        print_table(con, f"Top {top} Bluetooth device names", f"""
+            SELECT ssid AS name, count(*) AS devices
+            FROM nets WHERE type IN {bt_types} AND ssid IS NOT NULL
+            GROUP BY 1 ORDER BY devices DESC LIMIT {top}""")
+
+    if con.execute("SELECT count(*) FROM nets WHERE tags IS NOT NULL").fetchone()[0]:
+        print_table(con, f"Top {top} signature matches", f"""
+            SELECT t.tag, (SELECT string_agg(DISTINCT category, '; ') FROM signatures
+                           WHERE family = t.tag) AS category,
+                   count(*) FILTER (WHERE type = 'WIFI') AS wifi,
+                   count(*) FILTER (WHERE type <> 'WIFI') AS bluetooth,
+                   CAST(max(last_seen) AS DATE) AS last_seen
+            FROM (SELECT unnest(tags) AS tag, type, last_seen
+                  FROM nets WHERE tags IS NOT NULL) t
+            GROUP BY t.tag ORDER BY wifi + bluetooth DESC LIMIT {top}""")
+
+    if con.execute("SELECT count(*) FROM device_svc SEMI JOIN nets USING (type, mac)").fetchone()[0]:
+        print_table(con, f"Top {top} advertised Bluetooth services", f"""
+            SELECT d.svc AS uuid, coalesce(u.name, '') AS name, count(DISTINCT d.mac) AS devices
+            FROM (SELECT d.* FROM device_svc d SEMI JOIN nets n ON n.mac = d.mac AND n.type = d.type) d LEFT JOIN bt_uuid u ON u.uuid16 = d.svc16
+            GROUP BY ALL ORDER BY devices DESC LIMIT {top}""")
+
+    if con.execute("SELECT count(*) FROM ray_recordings").fetchone()[0]:
+        print_table(con, f"Most recent {top} Rayhunter recordings", f"""
+            SELECT r.name, r.first_ts AS started, r.last_ts AS ended, r.n_rows AS packets,
+                   count(a.level) FILTER (WHERE a.level_n >= 1) AS alerts,
+                   count(a.lat) FILTER (WHERE a.level_n >= 1) AS located,
+                   (SELECT count(*) FROM ray_gps g WHERE g.recording = r.name) AS gps_fixes,
+                   r.rayhunter_version AS version
+            FROM ray_recordings r LEFT JOIN ray_alerts a ON a.recording = r.name
+            GROUP BY ALL ORDER BY r.first_ts DESC NULLS LAST LIMIT {top}""")
+        print_table(con, "Rayhunter alerts by analyzer (all recordings; filters don't apply)", """
+            SELECT analyzer, level, count(*) AS alerts, count(lat) AS located,
+                   CAST(max(coalesce(real_ts, packet_ts)) AS DATE) AS last
+            FROM ray_alerts GROUP BY ALL ORDER BY max(level_n) DESC, alerts DESC""")
+        print_table(con, f"Latest {top} Rayhunter alerts, Low and above", f"""
+            SELECT coalesce(real_ts, packet_ts) AS time_utc, level, analyzer, message,
+                   coalesce(loc_source, 'not located') AS located_by
+            FROM ray_alerts WHERE level_n >= 1
+            ORDER BY packet_ts DESC NULLS LAST LIMIT {top}""")
+
+    if con.execute("SELECT count(*) FROM wardrives").fetchone()[0]:
+        print_table(con, f"Most recent {top} OUI SPY wardrives", f"""
+            WITH p AS (
+                SELECT session, node, lat, lon,
+                       lag(lat) OVER w AS plat, lag(lon) OVER w AS plon
+                FROM tracks WINDOW w AS (PARTITION BY session, node, segment ORDER BY seq)),
+            km AS (
+                SELECT session, max(km) AS km FROM (
+                    SELECT session, node, sum(6371 * 2 * asin(sqrt(
+                        pow(sin(radians(lat - plat) / 2), 2) +
+                        cos(radians(plat)) * cos(radians(lat)) * pow(sin(radians(lon - plon) / 2), 2)))) AS km
+                    FROM p WHERE plat IS NOT NULL GROUP BY ALL)
+                GROUP BY session)
+            SELECT w.id, w.label, w.start_ts AS started, w.end_ts AS ended,
+                   round(any_value(km.km), 1) AS km,
+                   count(s.mac) AS sightings, count(DISTINCT s.mac) AS devices,
+                   count(DISTINCT s.mac) FILTER (WHERE s.type = 'WIFI') AS wifi,
+                   string_agg(DISTINCT s.node, ', ') AS nodes
+            FROM wardrives w JOIN sights s ON s.session = w.id
+            LEFT JOIN km ON km.session = w.id
+            GROUP BY w.id, w.label, w.start_ts, w.end_ts
+            ORDER BY w.start_ts DESC NULLS LAST LIMIT {top}""")
+
+    print_table(con, f"Most recent {top} days", f"""
+        SELECT CAST(seen_at AS DATE) AS day, count(*) AS sightings,
+               count(DISTINCT mac) AS unique_devices
+        FROM sights WHERE seen_at IS NOT NULL
+        GROUP BY 1 ORDER BY 1 DESC LIMIT {top}""")
+
+    if args.map:
+        write_map(con, where, args.map, args)
+
+
+
+# --------------------------------------------------------------------------- map
+
+COLORS = {
+    "Open": "#d62728", "WEP": "#ff7f0e", "WPA (legacy)": "#e377c2",
+    "WPA2-Personal": "#1f77b4", "WPA2/WPA3 transition": "#17becf",
+    "WPA3-Personal": "#2ca02c", "OWE (Enhanced Open)": "#bcbd22",
+    "Enterprise": "#9467bd", "BLE": "#8c564b", "BT": "#7f7f7f",
+}
+
+
+def cmd_map(args):
+    con = connect(args.db)
+    require_networks(con)
+    write_map(con, filter_sql(args, con), args.output, args)
+
+
+def metres(lat1, lon1, lat2, lon2) -> float:
+    from math import asin, cos, radians, sin, sqrt
+    a = (sin(radians(lat2 - lat1) / 2) ** 2 +
+         cos(radians(lat1)) * cos(radians(lat2)) * sin(radians(lon2 - lon1) / 2) ** 2)
+    return 6371000 * 2 * asin(sqrt(min(1.0, a)))
+
+
+def add_routes(con, m, sessions, zones, step_m: float = 15.0):
+    """Draw the OUI SPY routes of these wardrives (one node each, the one with the most
+    points). Points are thinned to one per ~15 m. Routes obey near= / not near= filters,
+    so a map that leaves out home doesn't show the drive leaving it either."""
+    import folium
+    if not sessions:
+        return
+    lst = ",".join(sql_str(x) for x in sessions)
+    best = dict(con.execute(f"""
+        SELECT session, arg_max(node, n) FROM (
+            SELECT session, node, count(*) AS n FROM tracks WHERE session IN ({lst}) GROUP BY ALL)
+        GROUP BY session""").fetchall())
+    if not best:
+        return
+    labels = dict(con.execute(f"SELECT id, label FROM wardrives WHERE id IN ({lst})").fetchall())
+    pts = con.execute(f"""
+        SELECT session, node, segment, lat, lon FROM tracks WHERE session IN ({lst})
+        ORDER BY session, node, segment, seq""").fetchall()
+
+    def allowed(la, lo):
+        for kind, zl, zo, r in zones:
+            inside = metres(la, lo, zl, zo) <= r
+            if (kind == "out" and inside) or (kind == "in" and not inside):
+                return False
+        return True
+
+    lines, cur, key = [], [], None
+    for sess, node, seg, la, lo in pts:
+        if best.get(sess) != node:
+            continue
+        if (sess, seg) != key or not allowed(la, lo):
+            if len(cur) > 1:
+                lines.append((key[0], cur))
+            cur, key = [], (sess, seg)
+            if not allowed(la, lo):
+                continue
+        if not cur or metres(cur[-1][0], cur[-1][1], la, lo) >= step_m:
+            cur.append((la, lo))
+    if len(cur) > 1:
+        lines.append((key[0], cur))
+    if not lines:
+        return
+    fg = folium.FeatureGroup(name=f"Drive routes ({len(best)})")
+    for sess, line in lines:
+        folium.PolyLine(line, color="#444444", weight=3, opacity=0.6,
+                        tooltip=html.escape(f"{sess}: {labels.get(sess) or ''}")).add_to(fg)
+    fg.add_to(m)
+
+
+def mac_family(mac: str) -> str | None:
+    """Key shared by the BSSIDs of one access point. APs give each radio and each extra
+    network (hidden backhaul, guest, IoT) a neighbouring address: usually only the last byte
+    changes, and some also set the low bits of the first byte ('locally administered'). So
+    the first byte's top half plus the middle four bytes identify the AP."""
+    parts = (mac or "").upper().replace("-", ":").split(":")
+    if len(parts) != 6:
+        return None
+    try:
+        first = int(parts[0], 16) & 0xF0     # APs vary the low bits (02, 04, 08) of byte one
+    except ValueError:
+        return None
+    return f"{first:02X}:" + ":".join(parts[1:5])
+
+
+def leader_clusters(items: list, pos, meters: float) -> list[list]:
+    """Greedy clusters: each item joins the first cluster whose seed is within `meters`.
+    Items should come strongest-first so seeds are the best-placed ones."""
+    clusters: list[list] = []
+    for it in items:
+        la, lo = pos(it)
+        for c in clusters:
+            sla, slo = pos(c[0])
+            if metres(sla, slo, la, lo) <= meters:
+                c.append(it)
+                break
+        else:
+            clusters.append([it])
+    return clusters
+
+
+def group_by_ssid(rows: list[dict], meters: float):
+    """Split rows into (singles, groups) of Wi-Fi networks to draw as one bubble:
+      1. BSSIDs of one access point (neighbouring MACs, see mac_family) close together,
+         hidden networks included;
+      2. networks sharing an SSID within `meters` of each other.
+    Groups seeded on the strongest signal keep a group's spread to about 2 x meters, so a
+    chain SSID (xfinitywifi, a store's guest network) gets one bubble per place."""
+    wifi = [r for r in rows if r["type"] == "WIFI"]
+    singles = [r for r in rows if r["type"] != "WIFI"]
+    wifi.sort(key=lambda r: -(r["best_rssi"] if r["best_rssi"] is not None else -200))
+
+    # 1. access points: lists of rows
+    by_fam: dict[str, list[dict]] = {}
+    units: list[list[dict]] = []
+    for r in wifi:
+        fam = mac_family(r["mac"])
+        if fam:
+            by_fam.setdefault(fam, []).append(r)
+        else:
+            units.append([r])
+    for members in by_fam.values():
+        units += leader_clusters(members, lambda r: (r["est_lat"], r["est_lon"]), min(meters, 150))
+
+    # 2. join access points that share an SSID nearby (union-find over units)
+    parent = list(range(len(units)))
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    by_ssid: dict[str, list[int]] = {}
+    for i, u in enumerate(units):
+        for name in {r["ssid"] for r in u if r["ssid"]}:
+            by_ssid.setdefault(name, []).append(i)
+    for idx in by_ssid.values():
+        if len(idx) < 2:
+            continue
+        seed_pos = lambda i: (units[i][0]["est_lat"], units[i][0]["est_lon"])
+        for c in leader_clusters(idx, seed_pos, meters):
+            for i in c[1:]:
+                parent[find(i)] = find(c[0])
+
+    merged: dict[int, list[dict]] = {}
+    for i, u in enumerate(units):
+        merged.setdefault(find(i), []).extend(u)
+    groups = []
+    for g in merged.values():
+        (groups.append(g) if len(g) > 1 else singles.append(g[0]))
+    return singles, groups
+
+
+def add_ssid_bubble(g: list[dict], color: str, layer) -> None:
+    """One circle around every network in a same-SSID group, with a combined popup."""
+    import folium
+    lat = sum(r["est_lat"] for r in g) / len(g)
+    lon = sum(r["est_lon"] for r in g) / len(g)
+    radius = max(metres(lat, lon, r["est_lat"], r["est_lon"]) for r in g) + 30
+
+    def tally(values, top=4):
+        c = collections.Counter(v for v in values if v not in (None, ""))
+        return ", ".join(f"{k} ({n})" if n > 1 else str(k) for k, n in c.most_common(top)) or None
+
+    firsts = [r["first_seen"] for r in g if r["first_seen"]]
+    lasts = [r["last_seen"] for r in g if r["last_seen"]]
+    tags = sorted({t for r in g for t in (r["tags"] or [])})
+    sessions = sorted({x for r in g for x in (r["sessions"] or [])})
+    macs = [r["mac"] for r in sorted(g, key=lambda r: -(r["best_rssi"] or -200))]
+    names = collections.Counter(r["ssid"] or "(hidden)" for r in g)
+    label = " + ".join(n for n, _ in names.most_common(3)) + (" + ..." if len(names) > 3 else "")
+    n_aps = len({mac_family(r["mac"]) or r["mac"] for r in g})
+    fields = [
+        ("Signatures", ", ".join(tags) if tags else None),
+        ("SSID", tally((r["ssid"] or "(hidden)" for r in g), top=6)),
+        ("Networks", f"{len(g)} BSSIDs from about {n_aps} access point{'s' if n_aps != 1 else ''}, "
+                     f"within {radius:,.0f} m"),
+        ("Security", tally(r["security"] for r in g)),
+        ("Maker", tally(r["vendor"] for r in g)),
+        ("Bands", tally(r["band"] for r in g)),
+        ("WPS", f"{sum(1 for r in g if r['wps'])} of {len(g)}" if any(r["wps"] for r in g) else None),
+        ("Best RSSI", max((r["best_rssi"] for r in g if r["best_rssi"] is not None), default=None)),
+        ("Sightings", sum(r["n_sightings"] or 0 for r in g)),
+        ("First seen", fmt(min(firsts)) if firsts else None),
+        ("Last seen", fmt(max(lasts)) if lasts else None),
+        ("Wardrives", ", ".join(sessions) if sessions else None),
+        ("MACs", ", ".join(macs[:12]) + (f" +{len(macs) - 12} more" if len(macs) > 12 else "")),
+    ]
+    body = "<br>".join(f"<b>{k}:</b> {html.escape(str(v))}" for k, v in fields if v not in (None, ""))
+    folium.Circle([lat, lon], radius=radius, weight=2, color=color, fill=True,
+                  fill_color=color, fill_opacity=0.2,
+                  popup=folium.Popup(body, max_width=340),
+                  tooltip=html.escape(f"{label} ({len(g)} BSSIDs)")).add_to(layer)
+    folium.CircleMarker([lat, lon], radius=3, weight=0, fill=True, fill_color=color,
+                        fill_opacity=0.9).add_to(layer)
+
+
+def write_map(con, where: str, output: str, args):
+    """Map the devices in `networks` matching `where`. Used by map, report --map and sql --map."""
+    try:
+        import folium
+        from folium.plugins import HeatMap, MarkerCluster
+    except ImportError:
+        sys.exit("The map needs folium:  pip install folium")
+    limit = int(args.limit)
+    cur = con.execute(f"""
+        SELECT type, mac, ssid, security, vendor, bt_company, mfgr_id, channel, band,
+               best_rssi, first_seen, last_seen, n_sightings, wps, sessions, tags, device_class, random_addr, est_lat, est_lon
+        FROM networks
+        WHERE est_lat IS NOT NULL AND {where}
+        ORDER BY last_seen DESC NULLS LAST
+        LIMIT {limit + 1}""")
+    cols = [d[0] for d in cur.description]
+    rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+    if not rows:
+        print("Nothing to map with those filters (or none of the devices has a location).")
+        return
+    if len(rows) > limit:
+        rows = rows[:limit]
+        print(f"Showing the {limit:,} most recently seen devices (raise with --limit).")
+
+    center = [statistics.median(r["est_lat"] for r in rows),
+              statistics.median(r["est_lon"] for r in rows)]
+    if args.tiles == "osm":
+        m = folium.Map(location=center, zoom_start=14, tiles="OpenStreetMap", prefer_canvas=True)
+    elif args.tiles == "none":
+        m = folium.Map(location=center, zoom_start=14, tiles=None, prefer_canvas=True)
+        m.get_root().header.add_child(folium.Element(
+            "<style>.leaflet-container{background:#f4f4f2}</style>"))
+    else:  # URL template, e.g. http://localhost:8080/styles/basic/{z}/{x}/{y}.png
+        m = folium.Map(location=center, zoom_start=14, tiles=args.tiles,
+                       attr=args.attr or "custom tiles", prefer_canvas=True)
+
+    group_m = getattr(args, "group_ssid", None)
+    singles, ssid_groups = group_by_ssid(rows, group_m) if group_m else (rows, [])
+
+    def category(r):
+        return (r["security"] if r["type"] == "WIFI" else r["type"]) or "other"
+
+    groups: dict[str, list] = {}
+    bubbles: dict[str, list] = {}
+    for r in singles:
+        groups.setdefault(category(r), []).append(r)
+    for g in ssid_groups:
+        cat = collections.Counter(category(r) for r in g).most_common(1)[0][0]
+        bubbles.setdefault(cat, []).append(g)
+
+    def n_in(cat):
+        return len(groups.get(cat, [])) + sum(len(g) for g in bubbles.get(cat, []))
+
+    for cat in sorted(set(groups) | set(bubbles), key=lambda c: -n_in(c)):
+        fg = folium.FeatureGroup(name=f"{cat} ({n_in(cat):,})")
+        cluster = MarkerCluster(disableClusteringAtZoom=18).add_to(fg)
+        color = COLORS.get(cat, "#555555")
+        for g in bubbles.get(cat, []):
+            add_ssid_bubble(g, color, fg)
+        for r in groups.get(cat, []):
+            maker = r["vendor"] if r["type"] == "WIFI" else (
+                r["bt_company"] or (f"ID {r['mfgr_id']}" if r["mfgr_id"] is not None else None))
+            fields = [
+                ("Signatures", ", ".join(r["tags"]) if r["tags"] else None),
+                ("SSID / name", r["ssid"] or "(hidden)"), ("MAC", r["mac"]),
+                ("Type", r["type"]), ("Security", r["security"]), ("Maker", maker),
+                ("Class", r["device_class"]),
+                ("Address", {True: "random", False: "fixed"}.get(r["random_addr"])),
+                ("Channel", f"{r['channel']} ({r['band']})" if r["channel"] else None),
+                ("WPS", "yes" if r["wps"] else None), ("Best RSSI", r["best_rssi"]),
+                ("Sightings", r["n_sightings"]),
+                ("First seen", fmt(r["first_seen"])), ("Last seen", fmt(r["last_seen"])),
+                ("Wardrives", ", ".join(r["sessions"]) if r["sessions"] else None),
+            ]
+            body = "<br>".join(f"<b>{k}:</b> {html.escape(str(v))}"
+                               for k, v in fields if v not in (None, ""))
+            folium.CircleMarker(
+                [r["est_lat"], r["est_lon"]], radius=5, weight=1, color=color,
+                fill=True, fill_color=color, fill_opacity=0.8,
+                popup=folium.Popup(body, max_width=320),
+                tooltip=html.escape(r["ssid"] or r["mac"]),
+            ).add_to(cluster)
+        fg.add_to(m)
+
+    if args.heatmap:
+        HeatMap([[r["est_lat"], r["est_lon"]] for r in rows], name="Density heatmap",
+                show=False, radius=12).add_to(m)
+    add_ray_layer(con, m, args)
+    if not getattr(args, "no_routes", False):
+        add_routes(con, m, {x for r in rows for x in (r["sessions"] or [])},
+                   getattr(args, "zones", []) or [])
+    folium.LayerControl(collapsed=False).add_to(m)
+    m.save(output)
+    extra = (f", {sum(len(g) for g in ssid_groups):,} of them in {len(ssid_groups):,} bubbles"
+             if ssid_groups else "")
+    print(f"Wrote {output} ({len(rows):,} devices{extra})")
+    if args.serve:
+        serve(Path(output), args.port)
+
+
+def map_only_handler():
+    """A handler that serves the folder's .html pages only: no listing, no database."""
+    import http.server
+
+    class MapOnlyHandler(http.server.SimpleHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def send_head(self):
+            path = self.path.split("?", 1)[0].split("#", 1)[0].lstrip("/")
+            if not path.lower().endswith(".html") or "/" in path or "\\" in path or ".." in path:
+                self.send_error(404)
+                return None
+            return super().send_head()
+    return MapOnlyHandler
+
+
+def serve(page: Path, port: int):
+    """Serve the map over http://localhost. Tile servers such as OSM's refuse
+    requests without a Referer, which is what a page opened from file:// sends."""
+    import functools
+    import http.server
+    import webbrowser
+    page = page.resolve()
+    handler = functools.partial(map_only_handler(), directory=str(page.parent))
+    with http.server.ThreadingHTTPServer(("127.0.0.1", port), handler) as httpd:
+        url = f"http://127.0.0.1:{httpd.server_address[1]}/{page.name}"
+        print(f"Serving {url}  (Ctrl-C to stop)")
+        webbrowser.open(url)
+        try:
+            httpd.serve_forever()
+        except KeyboardInterrupt:
+            pass
+
+
+# --------------------------------------------------------------------------- export
+
+def json_default(v):
+    if isinstance(v, (datetime, date)):
+        return v.isoformat()
+    return str(v)
+
+
+FORMULA_RE = sql_str("^[=+@\t\r-]")   # leading characters a spreadsheet treats as a formula
+APOS = sql_str("'")
+
+
+def cmd_export(args):
+    con = connect(args.db)
+    require_networks(con)
+    out = Path(args.output).expanduser()
+    fmt_ = args.format or ("geojson" if out.suffix.lower() in (".geojson", ".json") else
+                           "parquet" if out.suffix.lower() == ".parquet" else "csv")
+    query = f"SELECT * FROM networks WHERE {filter_sql(args, con)}"
+    if fmt_ == "csv":
+        # Anyone can name a network "=HYPERLINK(...)": prefix text that a spreadsheet would
+        # run as a formula with ' so it opens as plain text.
+        cols = con.execute(f"DESCRIBE {query}").fetchall()
+        sel = ", ".join(
+            (f"CASE WHEN regexp_matches({q}, {FORMULA_RE}) THEN {APOS} || {q} ELSE {q} END AS {q}"
+             if typ == "VARCHAR" else q)
+            for name, typ, *_ in cols for q in ['"' + name.replace('"', '""') + '"'])
+        con.execute(f"COPY (SELECT {sel} FROM ({query})) TO {sql_str(out)} (HEADER, DELIMITER ',')")
+    elif fmt_ == "parquet":
+        con.execute(f"COPY ({query}) TO {sql_str(out)} (FORMAT parquet)")
+    else:
+        cur = con.execute(query + " AND est_lat IS NOT NULL")
+        cols = [d[0] for d in cur.description]
+        feats = []
+        for r in cur.fetchall():
+            props = dict(zip(cols, r))
+            lat, lon = props.pop("est_lat"), props.pop("est_lon")
+            feats.append({"type": "Feature",
+                          "geometry": {"type": "Point", "coordinates": [lon, lat]},
+                          "properties": props})
+        with open(out, "w", encoding="utf-8") as f:
+            json.dump({"type": "FeatureCollection", "features": feats}, f, default=json_default)
+    n = con.execute(f"SELECT count(*) FROM ({query})").fetchone()[0]
+    print(f"Wrote {out} ({fmt_}, {n:,} rows matched)")
+
+
+# --------------------------------------------------------------------------- sql
+
+def cmd_tui(args):
+    try:
+        import wd_tui
+    except ImportError as e:
+        sys.exit(f"The TUI needs Textual (pip install textual) and wd_tui.py next to wd.py: {e}")
+    wd_tui.run(sys.modules[__name__], args.db, args.theme)
+
+
+def cmd_forget(args):
+    """Remove imported files (and their rows) whose path contains a pattern."""
+    con = connect(args.db)
+    pats = list(args.patterns)
+    where = " OR ".join("contains(path, ?)" for _ in pats)
+    rows = con.execute(f"SELECT file_id, path, format, n_rows FROM files WHERE {where} ORDER BY file_id",
+                       pats).fetchall()
+    if not rows:
+        sys.exit("No imported files match. `python wd.py report` lists what's been imported.")
+    for fid, path, fmt, n in rows:
+        print(f"  {n or 0:>9,} rows  {path}  [{fmt}]")
+    if not args.yes:
+        if input(f"Forget these {len(rows)} file(s)? [y/N] ").strip().lower() not in ("y", "yes"):
+            sys.exit("Nothing changed.")
+    ids = [r[0] for r in rows]
+    marks = ", ".join("?" for _ in ids)
+    con.begin()
+    for t in ("sightings", "ray_alerts", "ray_gps", "ray_recordings"):
+        has = con.execute("SELECT 1 FROM information_schema.columns WHERE table_name = ? "
+                          "AND column_name = 'file_id'", [t]).fetchone()
+        if has:
+            con.execute(f"DELETE FROM {t} WHERE file_id IN ({marks})", ids)
+    con.execute(f"DELETE FROM files WHERE file_id IN ({marks})", ids)
+    con.commit()
+    print(f"Forgot {len(rows)} file(s).")
+    auto_build(con, args)
+
+
+def cmd_sql(args):
+    con = connect(args.db)
+    print_table(con, "result", args.query)
+    if args.map:
+        require_networks(con)
+        q = args.query.strip().rstrip(";")
+        cols = {r[0].lower() for r in con.execute(f"DESCRIBE {q}").fetchall()}
+        if "mac" not in cols:
+            sys.exit("--map needs a 'mac' column in the result (add it to your SELECT).")
+        match = "q.mac = networks.mac" + (" AND q.type = networks.type" if "type" in cols else "")
+        write_map(con, f"EXISTS (SELECT 1 FROM ({q}) q WHERE {match})", args.map, args)
+
+
+# --------------------------------------------------------------------------- main
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--db", default=DEFAULT_DB, help=f"DuckDB file (default: {DEFAULT_DB})")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("ingest", help="load WiGLE CSV(.gz), OUI SPY JSON and Rayhunter zip/ndjson files, or folders")
+    p.add_argument("--no-build", action="store_true", help="don't rebuild the networks table afterwards")
+    p.add_argument("paths", nargs="+")
+    p.add_argument("--oui-spy-csv", action="store_true",
+                   help="import OUI SPY's per-drive WiGLE CSVs too (normally skipped: they duplicate "
+                        "the JSON export and have no wardrive info)")
+    p.add_argument("--ray-offset", type=float, metavar="SECONDS",
+                   help="Rayhunter only: seconds to add to the modem clock to get real time, if "
+                        "its clock was off and the recording has no GPS file to work it out from")
+    p.add_argument("--reimport", action="store_true",
+                   help="re-read OUI SPY JSON files already imported (adds only what's missing, "
+                        "e.g. service UUIDs); WiGLE CSVs are never re-imported")
+    p.set_defaults(func=cmd_ingest)
+
+    p = sub.add_parser("lookups", help="download OUI vendor and Bluetooth company ID tables")
+    p.add_argument("--no-build", action="store_true", help="don't rebuild the networks table afterwards")
+    p.add_argument("--oui-file", action="append",
+                   help="local Wireshark manuf or IEEE oui.csv / mam.csv / oui36.csv instead of "
+                        "downloading; repeat to merge several (later files win on the same prefix)")
+    p.add_argument("--bt-file", action="append",
+                   help="local company_identifiers.yaml (repeatable, later files win)")
+    p.set_defaults(func=cmd_lookups)
+
+    p = sub.add_parser("signatures", help="manage device signature lists (OUI SPY library.json, OUI CSVs)")
+    p.add_argument("--no-build", action="store_true", help="don't rebuild the networks table afterwards")
+    p.add_argument("action", choices=["add", "list", "clear"])
+    p.add_argument("files", nargs="*")
+    p.add_argument("--source", help="name for this list (default: file name); re-adding replaces it")
+    p.add_argument("--category", help="category for lists that don't carry one")
+    p.set_defaults(func=cmd_signatures)
+
+    p = sub.add_parser("update-lists", help="fetch and load every vendor and signature list")
+    p.add_argument("--no-build", action="store_true", help="don't rebuild the networks table afterwards")
+    p.add_argument("--only", help="comma-separated subset: vendors,bluetooth,nite,flock-you,oui-spy")
+    p.add_argument("--apk", help="read OUI SPY's library from this local APK instead of downloading")
+    p.add_argument("--skip-apk", action="store_true",
+                   help="don't download a new OUI SPY APK (about 100 MB) when a release comes out")
+    p.set_defaults(func=cmd_update_lists)
+
+    p = sub.add_parser("build", help="aggregate sightings into the networks table")
+    p.add_argument("--max-accuracy", type=float, default=50,
+                   help="ignore GPS fixes worse than this many metres (default 50)")
+    p.add_argument("--rssi-window", type=float, default=15,
+                   help="use sightings within this many dB of the strongest for location (default 15)")
+    p.set_defaults(func=cmd_build)
+
+    def add_map_opts(p, standalone=False):
+        if not standalone:
+            p.add_argument("--map", metavar="FILE", help="also write a map of the same devices")
+        p.add_argument("--limit", type=int, default=30000, help="most devices on a map (default 30000)")
+        p.add_argument("--heatmap", action="store_true", help="add a density heatmap layer")
+        p.add_argument("--tiles", default="osm",
+                       help='basemap: "osm" (default), "none" for no basemap, or a tile URL '
+                            'template such as http://localhost:8080/{z}/{x}/{y}.png')
+        p.add_argument("--attr", help="attribution text for a custom --tiles URL")
+        p.add_argument("--serve", action="store_true",
+                       help="serve the map on localhost and open it (fixes OSM tiles blocked on file://)")
+        p.add_argument("--port", type=int, default=8765)
+        p.add_argument("--group-ssid", type=float, nargs="?", const=300.0, default=None, metavar="METERS",
+                       help="draw one bubble per access point (its neighbouring MACs, hidden networks "
+                            "included) and per SSID within METERS (default 300), instead of a dot each")
+        p.add_argument("--no-routes", action="store_true", help="don't draw OUI SPY drive routes")
+        p.add_argument("--no-ray", action="store_true", help="don't show Rayhunter alerts")
+        p.add_argument("--ray-level", default="low", choices=["info", "low", "medium", "high"],
+                       help="lowest Rayhunter alert level to show (default: low)")
+
+    def add_filters(p):
+        p.add_argument("terms", nargs="*", metavar="WORD",
+                       help="filter words, e.g. tag~flock sec=open band=6 rssi=-65.. not random "
+                            "(list them all: wd.py fields)")
+        p.add_argument("--type", help="e.g. WIFI or BLE,BT")
+        p.add_argument("--security", help='e.g. "Open,WEP"')
+        p.add_argument("--since", help="last seen on/after, e.g. 2026-11-01")
+        p.add_argument("--ssid", help="SQL ILIKE pattern, e.g. %%guest%%")
+        p.add_argument("--session", help="OUI SPY wardrive ID(s), e.g. L34 or L33,L34")
+        p.add_argument("--tag", help="only devices whose signature tags contain this text, e.g. axon")
+        p.add_argument("--where", help="any SQL condition on the networks table, e.g. "
+                                       "\"best_rssi > -60 AND vendor ILIKE '%%ubiquiti%%'\"")
+
+    p = sub.add_parser("report", help="print a text summary (filters apply to every section)")
+    p.add_argument("--top", type=int, default=15)
+    add_filters(p)
+    add_map_opts(p)
+    p.set_defaults(func=cmd_report)
+
+    p = sub.add_parser("map", help="write an interactive HTML map")
+    p.add_argument("-o", "--output", default="map.html")
+    add_map_opts(p, standalone=True)
+    add_filters(p)
+    p.set_defaults(func=cmd_map)
+
+    p = sub.add_parser("export", help="export networks as CSV, GeoJSON or Parquet")
+    p.add_argument("-o", "--output", required=True)
+    p.add_argument("--format", choices=["csv", "geojson", "parquet"],
+                   help="default: from the file extension")
+    add_filters(p)
+    p.set_defaults(func=cmd_export)
+
+    p = sub.add_parser("tui", help="browse in a terminal UI (needs: pip install textual)")
+    p.add_argument("--theme", default="catppuccin-macchiato",
+                   help="any Textual theme, e.g. catppuccin-mocha, nord, gruvbox, tokyo-night")
+    p.set_defaults(func=cmd_tui)
+
+    p = sub.add_parser("fields", help="list the filter words for report, map and export")
+    p.set_defaults(func=cmd_fields)
+
+    p = sub.add_parser("save", help="save a named filter (@name) or place (near=name)")
+    p.add_argument("what", choices=["filter", "place", "list", "rm"])
+    p.add_argument("name", nargs="?")
+    p.add_argument("value", nargs="*")
+    p.set_defaults(func=cmd_save)
+
+    p = sub.add_parser("forget", help="remove imported files (and their rows) by part of their path")
+    p.add_argument("--no-build", action="store_true", help="don't rebuild the networks table afterwards")
+    p.add_argument("patterns", nargs="+", help="e.g. OUI-SPY_wardrive_20261216")
+    p.add_argument("-y", "--yes", action="store_true", help="don't ask for confirmation")
+    p.set_defaults(func=cmd_forget)
+
+    p = sub.add_parser("sql", help="run a query and print the result")
+    p.add_argument("query")
+    add_map_opts(p)
+    p.set_defaults(func=cmd_sql)
+
+    # Filter words may sit before or after options (report tag~flock --map x.html not random),
+    # so words argparse leaves over are added back to the command's filter words.
+    args, extra = ap.parse_known_args()
+    if extra:
+        if hasattr(args, "terms") and not any(x.startswith("-") and not re.fullmatch(r"-\d.*", x)
+                                              for x in extra):
+            args.terms = list(args.terms or []) + extra
+        elif args.cmd == "save" and not any(x.startswith("--") for x in extra):
+            args.value = list(args.value or []) + extra
+        else:
+            ap.error(f"unrecognized arguments: {' '.join(extra)}")
+    try:
+        args.func(args)
+    except BrokenPipeError:  # e.g. `wd.py report | head`
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+
+
+if __name__ == "__main__":
+    main()
