@@ -246,6 +246,7 @@ class WdApp(App):
         Binding("3", "tab('tab-wardrives')", "Wardrives", show=False),
         Binding("4", "tab('tab-ray')", "Rayhunter", show=False),
         Binding("m", "map", "Map"),
+        Binding("M", "map_coverage", "Map+coverage"),
         Binding("e", "export", "Export"),
         Binding("s", "save", "Save filter"),
         Binding("at", "pick", "Saved"),
@@ -294,10 +295,7 @@ class WdApp(App):
 
     def on_mount(self) -> None:
         self.theme = getattr(self, "start_theme", THEME)
-        if not self.wd.has_networks(self.con):
-            self.set_status("No networks table yet: press b to build it.", error=True)
-            return
-        self.refresh_all()
+        self.refresh_all()      # builds the networks table first if it's missing or outdated
         self.query_one("#devices-table", DataTable).focus()
 
     # ------------------------------------------------------------------ helpers
@@ -330,10 +328,13 @@ class WdApp(App):
         self.refresh_all()
 
     def refresh_all(self) -> None:
-        cols = {r[0] for r in self.con.execute(
-            "SELECT column_name FROM information_schema.columns WHERE table_name = 'networks'").fetchall()}
-        if not self.wd.NETWORKS_NEEDS <= cols:
-            self.set_status("The networks table is from an older wd.py: press b to rebuild.", error=True)
+        if not self.wd.networks_current(self.con):
+            if getattr(self, "_auto_built", False):
+                self.set_status("Couldn't build the networks table: ingest some logs first.", error=True)
+                return
+            self._auto_built = True     # once: the rebuild calls refresh_all again
+            self.set_status("Updating the networks table for this version of wd.py...")
+            self.rebuild()
             return
         self.load_devices()
         self.load_summary()
@@ -397,6 +398,13 @@ class WdApp(App):
             ("Signature tags", ", ".join(d["tags"]) if d.get("tags") else None),
             ("Best RSSI", d.get("best_rssi")), ("Sightings", d.get("n_sightings")),
             ("Days seen", d.get("n_days")),
+            ("Drives", f"{d['drives']} over {d['spread_km']:g} km" if (d.get("drives") or 0) > 1
+             and d.get("spread_km") is not None else None),
+            ("New", "first seen on the latest drive" if d.get("is_new") else None),
+            ("Same name nearby", "with " + " and ".join(d["twin_with"]) + " security"
+             if d.get("twin_with") else None),
+            ("Names seen", " | ".join(d["ssid_history"]) if d.get("ssid_history") else None),
+            ("Security seen", " / ".join(d["security_history"]) if d.get("security_history") else None),
             ("First seen", d["first_seen"].strftime("%Y-%m-%d %H:%M") if d.get("first_seen") else None),
             ("Last seen", d["last_seen"].strftime("%Y-%m-%d %H:%M") if d.get("last_seen") else None),
             ("Location", f"{d['est_lat']:.6f}, {d['est_lon']:.6f}" if d.get("est_lat") is not None else None),
@@ -687,7 +695,14 @@ class WdApp(App):
                                   port=8765, zones=self.zones, no_routes=False, no_ray=False,
                                   ray_level="low", group_ssid=group_ssid, coverage=coverage)
 
+    def action_map_coverage(self) -> None:
+        """M: the map with each network's coverage area (same as :map coverage)."""
+        self.action_map(coverage=True)
+
     def action_map(self, group_ssid: float | None = None, coverage: bool = False) -> None:
+        if not self.wd.networks_current(self.con):
+            self.notify("The networks table is still being updated; try again in a moment.")
+            return
         self.set_status("Drawing the map...")
         self.make_map(self.where, self.map_args(group_ssid, coverage))
 
@@ -726,30 +741,11 @@ class WdApp(App):
 
     def do_export(self, name: str) -> None:
         out = Path(name).expanduser()
-        q = f"SELECT * FROM networks WHERE {self.where}"
         try:
-            if out.suffix.lower() in (".geojson", ".json"):
-                self.export_geojson(q, out)
-            elif out.suffix.lower() == ".parquet":
-                self.con.execute(f"COPY ({q}) TO {self.wd.sql_str(out)} (FORMAT parquet)")
-            else:
-                self.con.execute(f"COPY ({q}) TO {self.wd.sql_str(out)} (HEADER, DELIMITER ',')")
+            self.wd.export_networks(self.con, self.where, out)   # same output as `wd.py export`
             self.notify(f"Exported to {out.resolve()}", markup=False)
         except Exception as e:  # noqa: BLE001
             self.notify(f"Export failed: {e}", severity="error", markup=False)
-
-    def export_geojson(self, q: str, out: Path) -> None:
-        import json
-        cur = self.con.execute(q + " AND est_lat IS NOT NULL")
-        cols = [d[0] for d in cur.description]
-        feats = []
-        for r in cur.fetchall():
-            props = dict(zip(cols, r))
-            lat, lon = props.pop("est_lat"), props.pop("est_lon")
-            feats.append({"type": "Feature", "geometry": {"type": "Point", "coordinates": [lon, lat]},
-                          "properties": props})
-        out.write_text(json.dumps({"type": "FeatureCollection", "features": feats},
-                                  default=self.wd.json_default))
 
     def action_build(self) -> None:
         self.set_status("Rebuilding (aggregating sightings, tags, Rayhunter locations)...")

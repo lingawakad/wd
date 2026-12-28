@@ -1,6 +1,13 @@
 # wd.py: local wardriving analysis
 
-`wd.py` loads WiGLE-format CSVs and OUI SPY Recon JSON exports into a DuckDB file, rolls them up into one row per device, and gives you reports, maps and exports. It reads logs from the WiGLE Android app and from ESP32 firmwares that write the same format (`WigleWifi-1.4` and `1.6` headers, plain `.csv` or `.csv.gz`).
+`wd.py` loads wardriving logs into a DuckDB file, rolls them up into one row per device, and gives you reports, checks, interactive maps and exports. It reads:
+
+- **WiGLE-format CSVs** (`WigleWifi-1.4` and `1.6`, plain or `.gz`): the WiGLE Android app, ESP32 firmwares that write the same format, and Kismet's `.wiglecsv` logs.
+- **OUI SPY Recon JSON exports**, including wardrive sessions, drive routes and the boards' Bluetooth details.
+- **Rayhunter** recordings (`.zip` downloads or the analysis `.ndjson`), placed on your drive routes.
+- **Bluetooth Classic logs** in a small CSV format (see [below](#bluetooth-classic-logs)).
+
+On top of that it checks each drive for new devices, possible followers (trackers) and evil-twin networks, and keeps a watchlist.
 
 > **Use it legally and responsibly.** This project is for passive collection and analysis of radio signals that devices broadcast publicly: Wi-Fi beacons, Bluetooth advertisements and inquiry responses, sensor and aircraft transmissions. It doesn't connect to, transmit to, deauthenticate or attack anything, and nothing here should be modified to do so. The laws on receiving, logging and publishing radio data differ by country and state, and some places restrict recording, decoding or sharing certain signals. You are responsible for following the laws where you use it. Be careful with what you share: maps and exports can reveal where people live and the devices they carry. Leave out the area around your home with `not near=home,300` (see [Filter words](#filter-words)) before publishing anything. Provided as is, with no warranty; see [LICENSE](LICENSE).
 
@@ -8,7 +15,7 @@
 
 ```bash
 python3 -m venv ~/.venvs/wd && . ~/.venvs/wd/bin/activate
-pip install -r requirements.txt        # duckdb, folium
+pip install -r requirements.txt        # duckdb, folium, textual (textual only for the TUI)
 ```
 
 ## Workflow
@@ -21,9 +28,12 @@ python wd.py build                       # rebuild networks; ingest, forget, loo
                                          # signatures do this automatically (--no-build to skip); its
                                          # --max-accuracy and --rssi-window settings are remembered
 python wd.py report                      # text summary
-python wd.py map -o map.html --heatmap   # interactive map, one layer per security type
+python wd.py check                       # new on the latest drive, followers, evil twins, watchlist
+python wd.py map --serve                 # interactive map in your browser (see below)
+python wd.py channels near=home,300      # how crowded each Wi-Fi channel is around a place
 python wd.py export -o networks.geojson  # or .csv / .parquet for QGIS, Kepler.gl, pandas
-python wd.py sql "SELECT ..."            # ad-hoc queries
+python wd.py sql                         # list built-in queries; run one with: wd.py sql @NAME
+python wd.py sql "SELECT ..."            # or your own
 ```
 
 ### Map basemap
@@ -40,6 +50,8 @@ Opened straight from disk (`file://`), the map usually shows grey "access blocke
 pip install textual          # once
 python wd.py tui             # keep wd_tui.py next to wd.py
 ```
+
+If the database was last built by an older `wd.py`, the TUI (like every command) updates it automatically on start.
 
 The filter box at the top takes the same filter words as the CLI, including saved `@names`. Press Enter to apply them; a mistake shows in red and the previous filter stays in place. The tabs follow the filter:
 
@@ -64,6 +76,7 @@ Keys are vim-style:
 | `/` | Edit the filter. The cursor goes to the end, so you can add words. Enter applies; Esc drops the edit and goes back, like vim's command line. |
 | `:` | Command line: `:q`, `:map` (`:map group [M]` merges related networks into bubbles, `:map coverage` shades where each was heard), `:w FILE` (export), `:save NAME`, `:filter WORDS`, `:build`, `:help`, `:theme NAME` |
 | `m` / `e` / `s` | Map / export / save the current filter |
+| `M` | Map with coverage: each network's dot plus the shaded area it was heard over (same as `:map coverage`) |
 | `@` | Pick a saved filter or place (`j` `k` to move, Enter to add) |
 | `b` | Rebuild, after an `ingest` in another terminal |
 | `F1` | The filter-word reference (`j` `k` `gg` `G` scroll, `q` or Esc closes) |
@@ -73,7 +86,7 @@ Keys are vim-style:
 
 ### Filter words
 
-`report`, `map` and `export` accept short filter words. All of them must match:
+`report`, `map`, `export`, `check`, `channels` and the TUI accept short filter words. All of them must match:
 
 ```bash
 python wd.py report tag~flock                        # anything tagged Flock
@@ -109,14 +122,22 @@ python wd.py fields                                  # the full list
 | `first` | date first seen | see "Dates" below |
 | `last` | date last seen | see "Dates" below |
 | `tag` | signature tag | `tag~flock`, `tag=axon` |
-| `session` | OUI SPY wardrive ID | `session=L34`, `session=L33,L34` |
+| `session` | OUI SPY wardrive ID, or `last` for the latest | `session=L34`, `session=L33,L34`, `session=last` |
 | `node` | board that heard it | `node=FB98EC` |
 | `mac` | address, or part of one | `mac~B4:1E:52` |
 | `cid` | Bluetooth company ID, decimal or hex | `cid=76`, `cid=0x004C` |
 | `svc` | advertised Bluetooth service UUID | `svc=fffa` (Remote ID), `svc=180d` |
 | `near` | within a distance of a point or saved place (default 500 m) | `near=51.50,-0.12,300`, `near=home,300` |
+| `drives` | number of drives it was on (an OUI SPY session, or a day for other logs) | `drives=3..` |
+| `spread` | km between the farthest places it was seen | `spread=2..` |
 
-Flags, used on their own as a single word: `wifi`, `ble`, `wps`, `tkip` (TKIP only), `hidden` (Wi-Fi with no SSID), `random` (random address: the locally-administered bit for Wi-Fi, OUI SPY's random-address flag for Bluetooth), `tagged` (any signature match) and `located` (has a location estimate).
+Flags, used on their own as a single word: `wifi`, `ble`, `wps`, `tkip` (TKIP only), `hidden` (Wi-Fi with no SSID), `random` (random address: the locally-administered bit for Wi-Fi, OUI SPY's random-address flag for Bluetooth), `tagged` (any signature match) and `located` (has a location estimate). These come from `build`'s history checks (see [Checks](#checks-whats-new-followers-evil-twins-watchlist)):
+
+- `new`: first seen on the latest drive.
+- `follower`: on 3+ drives over 2+ days, 1+ km apart, and not one of yours.
+- `twin`: a same-named Wi-Fi network with another kind of security is within 300 m.
+- `changed`: Wi-Fi whose SSID or kind of security changed over time.
+- `mine`: matches one of your own devices.
 
 #### Dates
 
@@ -147,6 +168,44 @@ python wd.py save list        # and: wd.py save rm NAME
 
 `not near=...` also drops devices without a location estimate, so nothing from around that place can end up on a shared map.
 
+### Checks: what's new, followers, evil twins, watchlist
+
+`ingest` ends with a short digest of the latest drive: how many devices are new, how many possible followers there are, and any watchlist hits. `check` has the details:
+
+```bash
+python wd.py check                    # everything below
+python wd.py check followers          # or: new, twins, changes, watch (several are fine)
+python wd.py check new type=ble       # filter words narrow any check
+```
+
+- **New on the latest drive:** devices first seen on the most recent drive, signature matches first, then strongest signal.
+- **Possible followers:** devices seen on 3 or more drives, on at least 2 different days, with sightings 1 km or more apart. A tag, phone or car hotspot that keeps turning up wherever you go shows up here. Your own devices will too, until you mark them: `python wd.py save mine my-phone mac=AA:BB:CC:DD:EE:FF`. Bluetooth devices that rotate random addresses rarely repeat, so this mostly catches fixed-address devices. Many trackers and older gadgets use those.
+- **Same name, another kind of security nearby:** an open or WEP copy of a password-protected network within 300 m, or a personal copy of an enterprise one. That's the classic shape of an evil twin, though misconfigured access points look the same. Only broad families are compared (open, WEP, password, enterprise), so a mesh mixing WPA2 and WPA3, or an OWE transition pair, doesn't count.
+- **Changed over time:** a BSSID that was renamed, or whose security family changed, between sightings.
+- **Watchlist:** devices you save with `python wd.py save watch NAME WORDS...` (any filter words: `mac=…`, `ssid~"AXIS"`, `tag~flock`). `ingest` reports hits in the files it just imported; `check watch` shows all-time hits.
+
+The same results work as filter words everywhere: `wd.py map follower --coverage --serve` maps where each possible follower was heard.
+
+### Channel congestion
+
+```bash
+python wd.py channels near=home,300
+```
+
+Counts the Wi-Fi networks on each channel within the filters, with signals of -70 dBm or stronger counted double. For 2.4 GHz it scores the overlap on 1, 6 and 11 and names the quietest. For 5 GHz it compares the blocks: wide networks cover a whole block, not just their primary channel. It suggests the quieter non-DFS block and its emptiest channel.
+
+### Saved queries
+
+`python wd.py sql` on its own lists the built-in queries: WPA3 adoption by maker, open networks, WPS by maker, hidden networks by maker, devices per drive, followers and evil twins. Run one with `@`:
+
+```bash
+python wd.py sql @wpa3-by-vendor
+python wd.py save query cafes "SELECT ssid, security, mac FROM networks WHERE ssid ILIKE '%cafe%'"
+python wd.py sql @cafes --map cafes.html
+```
+
+A saved query with the same name as a built-in one replaces it. `save list` shows everything saved, and `save rm NAME` removes one.
+
 ### Filters, and mapping what you're looking at
 
 `report`, `map` and `export` share the same filters: the filter words above, the older options (`--type`, `--security`, `--since`, `--ssid`, `--session`, `--tag`), and `--where` for any SQL condition on the `networks` table. With filters, every section of `report` covers only the matching devices. Add `--map FILE` (plus `--serve`, `--heatmap` or `--tiles` if wanted) to `report` or `sql` to map the same selection:
@@ -165,6 +224,11 @@ python wd.py sql "SELECT mac, ssid, vendor FROM networks WHERE vendor ILIKE '%es
 - **Networks with the same SSID within 300 m.** For example an office or campus network, or a mesh system along a street.
 
 The popup shows the SSIDs (hidden ones as `(hidden)`), how many BSSIDs and roughly how many access points the bubble covers, and sums up their security, makers, bands and sightings. `--group-ssid 100` makes groups tighter, `--group-ssid 1000` looser. A chain SSID such as `xfinitywifi` still gets one bubble per place, not one across town: each group stays within about twice the distance. It works on `map`, `report --map` and `sql --map`, and in the TUI as `:map group` or `:map group 500`. The same MAC is always a single dot anyway: `build` merges all of its sightings, from every drive, into one position.
+
+Every map is interactive beyond the usual popups:
+
+- **Click a network** (its dot, bubble or shaded area) to highlight it and fade everything else. Click empty map, press Esc, or use "show all" to bring the rest back.
+- **The panel at the bottom left** counts the networks in view. Zoomed in to street level, it lists them, strongest signal first, with security, best RSSI and the number of BSSIDs for bubbles. Click a name to highlight it and open its popup; the list leaves out layers you've switched off.
 
 `--coverage` also shades the area each network was heard over, behind its dot. The dot stays at the estimated position (signal-weighted from the strongest sightings). The shaded, dashed area is the outline of every GPS fix that heard the network, padded by 20 m, with GPS jumps far beyond the rest dropped. The popup gives its reach ("heard up to 180 m from the dot") and the number of fixes. Together with `--group-ssid`, a bubble's area covers all its access points, so a mesh or campus network shows its whole footprint.
 
@@ -295,6 +359,9 @@ The derived columns in `networks` are:
 - `first_seen`, `last_seen`, `n_sightings`, `n_days`, `best_rssi`.
 - `sessions` and `nodes`: lists of the OUI SPY wardrives and boards that heard the device.
 - `random_addr`: whether the address is random. For Wi-Fi this is the locally administered bit. For Bluetooth it's OUI SPY's `rnd` flag, and it's empty for Bluetooth devices only seen in WiGLE CSVs.
+- `drives`, `drive_days`, `spread_km`: how many drives the device was on (an OUI SPY session, or a calendar day for other logs), on how many days, and the km between the farthest places it was seen. `is_new` is true when its first drive is the latest one.
+- `twin_with`: for Wi-Fi, the security families (open, WEP, password, enterprise) of same-named networks within 300 m that differ from this one's.
+- `ssid_history` and `security_history`: for Wi-Fi seen with more than one SSID or security family, the values in the order they were first seen.
 - `rnd`, `appearance`, `device_class`, `adv_flags`: OUI SPY's random-address flag, the advertised GAP appearance value and its category name, and the advertising flags byte. They're kept in `device_info` and refreshed from the newest export each time one is imported.
 
 ## Caveats
@@ -306,20 +373,16 @@ The derived columns in `networks` are:
 
 ## Things to try with `wd.py sql` (or `duckdb wardrive.duckdb`)
 
-```sql
--- APs that showed up between two drives of the same area
-SELECT mac, ssid, security, first_seen FROM networks
-WHERE type='WIFI' AND first_seen >= '2026-12-01' ORDER BY first_seen;
+`wd.py sql` on its own lists the built-in queries (WPA3 adoption by maker, open networks, WPS, hidden networks, devices per drive, followers, evil twins). For your own, put the whole query in double quotes so the shell passes it as one piece. That matters in fish, which treats `(...)` as a command substitution. The query's own single quotes can stay. Save one you'll reuse with `wd.py save query NAME "..."`.
 
+```sql
 -- Multi-BSSID devices: SSIDs broadcast from many BSSIDs, by vendor
 SELECT ssid, vendor, count(*) n FROM networks WHERE type='WIFI' AND ssid IS NOT NULL
 GROUP BY ALL HAVING n > 3 ORDER BY n DESC;
 
--- WPA3 adoption by vendor
-SELECT vendor, count(*) total,
-       round(100.0*count(*) FILTER (WHERE security LIKE '%WPA3%')/count(*),1) pct_wpa3
-FROM networks WHERE type='WIFI' AND vendor IS NOT NULL
-GROUP BY vendor HAVING total >= 20 ORDER BY pct_wpa3 DESC;
+-- Networks first seen this month, per maker
+SELECT coalesce(vendor, '?') AS vendor, count(*) n FROM networks
+WHERE type='WIFI' AND first_seen >= date_trunc('month', current_date) GROUP BY 1 ORDER BY n DESC;
 
 -- RSSI vs distance from the estimated position, per AP (a start on path-loss fitting)
 SELECT n.mac, s.rssi,

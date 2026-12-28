@@ -333,16 +333,25 @@ def has_networks(con) -> bool:
         "SELECT 1 FROM information_schema.tables WHERE table_name = 'networks'").fetchone())
 
 
-NETWORKS_NEEDS = {"device_class", "random_addr", "tags", "sessions"}  # newest build columns
+NETWORKS_NEEDS = {"device_class", "random_addr", "tags", "sessions", "drives", "twin_with", "is_new"}  # newest build columns
+
+
+def networks_current(con) -> bool:
+    """True if the networks table exists and has every column this wd.py uses."""
+    cols = {r[0] for r in con.execute(
+        "SELECT column_name FROM information_schema.columns WHERE table_name = 'networks'").fetchall()}
+    return NETWORKS_NEEDS <= cols
 
 
 def require_networks(con):
-    if not has_networks(con):
-        sys.exit("No networks table yet. Run:  python wd.py build")
-    cols = {r[0] for r in con.execute(
-        "SELECT column_name FROM information_schema.columns WHERE table_name = 'networks'").fetchall()}
-    if not NETWORKS_NEEDS <= cols:
-        sys.exit("The networks table was built by an older wd.py. Run:  python wd.py build")
+    """Make sure `networks` is there and current, building it if there's data to build from."""
+    if networks_current(con):
+        return
+    if not con.execute("SELECT count(*) FROM sightings").fetchone()[0]:
+        sys.exit("No data yet. Run:  python wd.py ingest <files or folder>")
+    print("Updating the networks table for this version of wd.py...")
+    do_build(con, **build_settings(con))
+    print()
 
 
 def fmt(v) -> str:
@@ -707,13 +716,14 @@ def cmd_ingest(args):
     con = connect(args.db)
     paths = expand(args.paths)
     if not paths:
-        sys.exit("No CSV files found.")
+        sys.exit("No log files found (.csv, .csv.gz, .wiglecsv, .json, .ndjson or .zip).")
+    first_new_file = con.execute("SELECT coalesce(max(file_id), 0) + 1 FROM files").fetchone()[0]
     total = 0
     for p in paths:
         digest = file_sha256(p)
         seen = con.execute("SELECT file_id FROM files WHERE sha256 = ?", [digest]).fetchone()
         if re.match(r"(rtl433-\d{6}\.json|gps-\d{6}\.ndjson)$", p.name.lower()):
-            print(f"  skip (Pi rig rtl_433 / GPS track; not imported yet)  {p}")
+            print(f"  skip (rtl_433 / GPS track log; not supported yet)  {p}")
             continue
         is_json = p.name.lower().endswith((".json", ".json.gz"))
         is_ray = p.name.lower().endswith((".ndjson", ".zip"))
@@ -783,8 +793,8 @@ def cmd_ingest(args):
               f"{', ' + meta['model'] if meta.get('model') else ''}]")
     locate_ray_alerts(con)
     print(f"\nImported {total:,} rows.")
-    if total or not has_networks(con):
-        auto_build(con, args)
+    if (total or not networks_current(con)) and auto_build(con, args):
+        ingest_digest(con, first_new_file)
 
 
 # --------------------------------------------------------------------------- rayhunter
@@ -1618,6 +1628,86 @@ def cmd_update_lists(args):
 BUILD_DEFAULTS = {"max_accuracy": 50.0, "rssi_window": 15.0}
 
 
+def sec_family(expr: str) -> str:
+    """Broad security family of a security label: 'open', 'WEP', 'password', 'enterprise'.
+    WPA versions are lumped together because one network's radios (and different apps)
+    often report them differently; OWE counts as open (OWE transition pairs an open BSSID
+    with an OWE one under the same name)."""
+    return f"""CASE WHEN {expr} IN ('Open', 'OWE (Enhanced Open)') THEN 'open'
+                WHEN {expr} = 'WEP' THEN 'WEP'
+                WHEN {expr} = 'Enterprise' THEN 'enterprise'
+                WHEN {expr} IN ('WPA (legacy)', 'WPA2-Personal', 'WPA2/WPA3 transition',
+                                'WPA3-Personal') THEN 'password' END"""
+
+
+def km_between(la1, lo1, la2, lo2) -> str:
+    return (f"(6371 * 2 * asin(sqrt(pow(sin(radians({la2} - {la1}) / 2), 2) + cos(radians({la1})) "
+            f"* cos(radians({la2})) * pow(sin(radians({lo2} - {lo1}) / 2), 2))))")
+
+
+# After BUILD_SQL and TAG_SQL: how many drives each device was on and how far apart, whether a
+# same-named network with another kind of security sits nearby, and SSID/security changes.
+# A "drive" is an OUI SPY session, or a calendar day for logs without one.
+HISTORY_SQL = """
+CREATE OR REPLACE TEMP TABLE x_drive AS
+SELECT type, mac, coalesce(session, strftime(seen_at, '%Y-%m-%d')) AS drive,
+       avg(lat) AS la, avg(lon) AS lo, min(seen_at) AS t0
+FROM sightings
+WHERE lat IS NOT NULL AND lon IS NOT NULL AND NOT (lat = 0 AND lon = 0)
+  AND (acc_m IS NULL OR acc_m <= {max_acc})
+GROUP BY ALL;
+
+CREATE OR REPLACE TEMP TABLE x_latest AS            -- the drive that started last
+SELECT drive FROM (SELECT coalesce(session, strftime(seen_at, '%Y-%m-%d')) AS drive,
+                          min(seen_at) AS t0
+                   FROM sightings WHERE seen_at IS NOT NULL GROUP BY 1)
+ORDER BY t0 DESC LIMIT 1;
+
+CREATE OR REPLACE TEMP TABLE x_places AS
+SELECT type, mac, count(*) AS drives, count(DISTINCT CAST(t0 AS DATE)) AS drive_days,
+       round({spread}, 2) AS spread_km, arg_min(drive, t0) AS first_drive
+FROM x_drive GROUP BY ALL;
+
+CREATE OR REPLACE TEMP TABLE x_hist AS            -- names and security families, oldest first
+WITH a AS (SELECT a.mac, nullif(trim(a.ssid), '') AS ssid, {sec_fam_raw} AS fam, a.seen_at
+           FROM sightings a WHERE a.type = 'WIFI'),
+n AS (SELECT mac, list(ssid ORDER BY t) AS ssids FROM
+        (SELECT mac, ssid, min(seen_at) AS t FROM a WHERE ssid IS NOT NULL GROUP BY ALL) GROUP BY mac),
+f AS (SELECT mac, list(fam ORDER BY t) AS fams FROM
+        (SELECT mac, fam, min(seen_at) AS t FROM a WHERE fam IS NOT NULL GROUP BY ALL) GROUP BY mac)
+SELECT coalesce(n.mac, f.mac) AS mac, n.ssids, f.fams FROM n FULL JOIN f ON f.mac = n.mac;
+
+CREATE OR REPLACE TEMP TABLE x_twin AS
+WITH w AS (SELECT mac, ssid, {sec_fam_net} AS fam, est_lat AS la, est_lon AS lo
+           FROM networks WHERE type = 'WIFI' AND ssid IS NOT NULL AND est_lat IS NOT NULL)
+SELECT a.mac, list(DISTINCT b.fam ORDER BY b.fam) AS twin_with
+FROM w a JOIN w b ON a.ssid = b.ssid AND a.mac <> b.mac AND a.fam <> b.fam
+                 AND abs(a.la - b.la) < 0.003 AND abs(a.lo - b.lo) < 0.015   -- >300 m up to ~80 deg
+WHERE {pair_km} <= 0.3
+GROUP BY a.mac;
+
+CREATE OR REPLACE TABLE networks AS
+SELECT n.*, coalesce(p.drives, 0) AS drives, p.drive_days, p.spread_km,
+       (p.first_drive IS NOT NULL AND p.first_drive = (SELECT drive FROM x_latest)) AS is_new,
+       CASE WHEN len(h.ssids) > 1 THEN h.ssids END AS ssid_history,
+       CASE WHEN len(h.fams) > 1 THEN h.fams END AS security_history,
+       t.twin_with
+FROM networks n
+LEFT JOIN x_places p USING (type, mac)
+LEFT JOIN x_hist h ON n.type = 'WIFI' AND h.mac = n.mac
+LEFT JOIN x_twin t ON n.type = 'WIFI' AND t.mac = n.mac;
+"""
+
+
+def history_sql(max_acc: float) -> str:
+    return HISTORY_SQL.format(
+        max_acc=float(max_acc),
+        spread=km_between("min(la)", "min(lo)", "max(la)", "max(lo)"),
+        sec_fam_raw=sec_family("(" + SECURITY_CASE.strip() + ")"),
+        sec_fam_net=sec_family("security"),
+        pair_km=km_between("a.la", "a.lo", "b.la", "b.lo"))
+
+
 def build_settings(con) -> dict:
     """The settings of the last explicit `build`, so automatic rebuilds keep them."""
     out = dict(BUILD_DEFAULTS)
@@ -1635,6 +1725,7 @@ def do_build(con, max_accuracy: float, rssi_window: float) -> None:
     con.execute(BUILD_SQL.format(max_acc=float(max_accuracy), window=float(rssi_window),
                                  security=SECURITY_CASE, band=BAND_CASE, cod=COD_CASE))
     con.execute(TAG_SQL)
+    con.execute(history_sql(max_accuracy))
     locate_ray_alerts(con)
     print_table(con, "networks built", """
         SELECT type, count(*) AS devices, count(est_lat) AS located,
@@ -1648,13 +1739,14 @@ def auto_build(con, args, reason: str = "") -> None:
     """Rebuild `networks` after something changed it, unless --no-build was given."""
     if getattr(args, "no_build", False):
         print(f"\n{reason + ' ' if reason else ''}Skipped building (--no-build). Run: python wd.py build")
-        return
+        return False
     if not con.execute("SELECT count(*) FROM sightings").fetchone()[0]:
         if has_networks(con):
             con.execute("DROP TABLE networks")
-        return
+        return False
     print()
     do_build(con, **build_settings(con))
+    return True
 
 
 def cmd_build(args):
@@ -1689,13 +1781,15 @@ FIELDS = {
     "first":   ("first_seen", "date", "first seen: 2026-12-01, today, 7d, 2w, 3m"),
     "last":    ("last_seen", "date", "last seen (same formats)"),
     "tag":     ("tags", "list", "signature tag, e.g. flock, axon"),
-    "session": ("sessions", "list", "OUI SPY wardrive ID, e.g. L34"),
+    "session": ("sessions", "list", "OUI SPY wardrive ID, e.g. L34, or last for the latest"),
     "node":    ("nodes", "list", "board that heard it, e.g. FB98EC"),
     "class":   ("device_class", "text", "Bluetooth device class, e.g. phone, watch, hid, audio, car"),
     "mac":     ("mac", "text", "address, or part of one"),
     "cid":     ("mfgr_id", "num", "Bluetooth company ID (decimal or 0x hex)"),
     "svc":     (None, "svc", "advertised Bluetooth service UUID, e.g. fffa"),
     "near":    (None, "near", "LAT,LON,METRES or PLACE,METRES (see `save place`)"),
+    "drives":  ("drives", "num", "number of drives it was on (OUI SPY sessions, or days)"),
+    "spread":  ("spread_km", "num", "km between the farthest places it was seen"),
 }
 ALIASES = {"appearance": "class", "name": "ssid", "security": "sec", "channel": "ch", "maker": "vendor",
            "sightings": "seen", "tags": "tag", "wardrive": "session", "company": "cid"}
@@ -1709,7 +1803,15 @@ FLAGS = {
     "located": ("est_lat IS NOT NULL", "has a location estimate"),
     "wifi":    ("type = 'WIFI'", "Wi-Fi only"),
     "ble":     ("type IN ('BLE', 'BT')", "Bluetooth only"),
+    "new":     ("coalesce(is_new, FALSE)", "first seen on the latest drive"),
+    "follower": (None, "on 3+ drives on 2+ days, 1+ km apart (possible tracker); not your own"),
+    "twin":    ("twin_with IS NOT NULL",
+                "a same-named Wi-Fi network with another kind of security is within 300 m"),
+    "changed": ("(ssid_history IS NOT NULL OR security_history IS NOT NULL)",
+                "Wi-Fi whose SSID or kind of security changed over time"),
+    "mine":    (None, "matches one of your own devices (see `save mine`)"),
 }
+FOLLOWER_SQL = "(drives >= 3 AND coalesce(drive_days, 0) >= 2 AND coalesce(spread_km, 0) >= 1)"
 TERM_RE = re.compile(r"^(?P<f>[a-z_.0-9]+)(?P<op>=|~)(?P<v>.*)$", re.I)
 
 
@@ -1763,8 +1865,29 @@ def parse_near(con, parts) -> tuple[float, float, float]:
     return float(parts[0]), float(parts[1]), float(parts[2]) if len(parts) == 3 else 500.0
 
 
+def saved_terms_sql(con, kind: str, depth: int) -> str:
+    """OR of every saved filter of one kind (watch, mine), or FALSE if there are none."""
+    if con is None:
+        return "FALSE"
+    parts = []
+    for (value,) in con.execute("SELECT value FROM saved WHERE kind = ? ORDER BY name", [kind]).fetchall():
+        parts.append(f"({terms_sql(con, shlex.split(value), depth + 1)})")
+    return "(" + " OR ".join(parts) + ")" if parts else "FALSE"
+
+
+def latest_wardrive(con) -> str | None:
+    if con is None:
+        return None
+    r = con.execute("SELECT id FROM wardrives ORDER BY start_ts DESC NULLS LAST LIMIT 1").fetchone()
+    return r[0] if r else None
+
+
 def term_sql(con, term: str, depth: int = 0) -> str:
     low = term.lower()
+    if low == "mine":
+        return saved_terms_sql(con, "mine", depth)
+    if low == "follower":
+        return f"({FOLLOWER_SQL} AND NOT coalesce({saved_terms_sql(con, 'mine', depth)}, FALSE))"
     if low in FLAGS:
         return FLAGS[low][0]
     m = TERM_RE.match(term)
@@ -1804,6 +1927,11 @@ def term_sql(con, term: str, depth: int = 0) -> str:
     if kind == "date":
         return range_sql(f"CAST({expr} AS DATE)", v, rel_date)
     if kind == "list":
+        if f == "session" and any(x.lower() in ("last", "latest") for x in vals):
+            last = latest_wardrive(con)
+            if not last:
+                raise ValueError("session=last: no OUI SPY wardrives imported yet")
+            vals = [last if x.lower() in ("last", "latest") else x for x in vals]
         joined = f"('|' || lower(array_to_string({expr}, '|')) || '|')"
         if op == "~":
             return "(" + " OR ".join(f"{joined} LIKE {sql_str('%' + x.lower() + '%')}" for x in vals) + ")"
@@ -1814,9 +1942,7 @@ def term_sql(con, term: str, depth: int = 0) -> str:
                 f"AND d.mac = networks.mac AND d.svc IN ({', '.join(sql_str(s) for s in svcs if s)}))")
     if kind == "near":
         lat, lon, radius = parse_near(con, vals)
-        return (f"(6371000 * 2 * asin(sqrt(pow(sin(radians(est_lat - {lat}) / 2), 2) + "
-                f"cos(radians({lat})) * cos(radians(est_lat)) * "
-                f"pow(sin(radians(est_lon - {lon}) / 2), 2))) <= {radius})")
+        return f"({km_between(lat, lon, 'est_lat', 'est_lon')} * 1000 <= {radius})"
     raise ValueError(f"can't filter on {f!r}")
 
 
@@ -1877,14 +2003,29 @@ Examples:
   wd.py report vendor~espressif not random""")
 
 
+SAVE_KINDS = {
+    "filter": "filter words, used as @NAME",
+    "place": "LAT,LON, used as near=NAME,METRES",
+    "query": "an SQL query, run with: wd.py sql @NAME",
+    "watch": "filter words; ingest and `check` report devices that match",
+    "mine": "filter words for your own devices; left out of follower checks",
+}
+
+
 def cmd_save(args):
     con = connect(args.db)
-    if args.what in ("filter", "place"):
+    if args.what in SAVE_KINDS:
         if not args.name or not args.value:
-            sys.exit(f"usage: wd.py save {args.what} NAME " +
-                     ("WORDS..." if args.what == "filter" else "LAT,LON"))
+            usage = {"place": "LAT,LON", "query": '"SELECT ..."'}.get(args.what, "WORDS...")
+            sys.exit(f"usage: wd.py save {args.what} NAME {usage}")
         value = " ".join(shlex.quote(v) for v in args.value)
-        if args.what == "filter":
+        if args.what == "query":
+            value = " ".join(args.value).strip().rstrip(";")
+            try:
+                con.execute(f"EXPLAIN {value}")
+            except duckdb.Error as e:
+                sys.exit(f"Not saved: {e}")
+        elif args.what in ("filter", "watch", "mine"):
             try:
                 terms_sql(con, args.value)  # check it parses before saving
             except ValueError as e:
@@ -1898,9 +2039,155 @@ def cmd_save(args):
         con.execute("INSERT OR REPLACE INTO saved VALUES (?, ?, ?)", [args.what, args.name, value])
         print(f"Saved {args.what} '{args.name}': {value}")
     elif args.what == "rm":
+        if not args.name:
+            sys.exit("usage: wd.py save rm NAME")
+        n = con.execute("SELECT count(*) FROM saved WHERE name = ? AND kind <> 'setting'",
+                        [args.name]).fetchone()[0]
         con.execute("DELETE FROM saved WHERE name = ? AND kind <> 'setting'", [args.name])
-        print(f"Removed '{args.name}'.")
+        print(f"Removed '{args.name}'." if n else f"Nothing saved as '{args.name}'.")
     print_table(con, "saved", "SELECT kind, name, value FROM saved WHERE kind <> 'setting' ORDER BY kind, name")
+
+
+# --------------------------------------------------------------------------- check
+
+CHECKS = ["new", "followers", "twins", "changes", "watch"]
+
+
+def latest_drive_label(con) -> str:
+    r = con.execute("""
+        SELECT coalesce(session, strftime(seen_at, '%Y-%m-%d')) AS drive, min(seen_at) AS t0
+        FROM sightings WHERE seen_at IS NOT NULL GROUP BY 1 ORDER BY t0 DESC LIMIT 1""").fetchone()
+    return f"{r[0]}, started {fmt(r[1])}" if r else "none"
+
+
+def check_new(con, top: int) -> int:
+    n = con.execute("SELECT count(*) FROM nets WHERE is_new").fetchone()[0]
+    print_table(con, f"New on the latest drive ({latest_drive_label(con)})", """
+        SELECT type, count(*) AS devices, count(tags) AS tagged, count(*) FILTER (WHERE twin_with
+               IS NOT NULL) AS twins, count(est_lat) AS located
+        FROM nets WHERE is_new GROUP BY type ORDER BY devices DESC""")
+    if n:
+        print_table(con, f"Notable new devices (signature matches first, then strongest; top {top})", f"""
+            SELECT type, coalesce(ssid, '') AS name, mac, coalesce(vendor, bt_company, '') AS maker,
+                   coalesce(security, device_class, '') AS kind, best_rssi AS rssi,
+                   coalesce(array_to_string(tags, ', '), '') AS tags
+            FROM nets WHERE is_new
+            ORDER BY tags IS NULL, best_rssi DESC NULLS LAST LIMIT {top}""")
+    return n
+
+
+def check_followers(con, top: int) -> int:
+    follower = term_sql(con, "follower")
+    n = con.execute(f"SELECT count(*) FROM nets WHERE {follower}").fetchone()[0]
+    print_table(con, "Possible followers: on 3+ drives over 2+ days, 1+ km apart (your own devices "
+                     "excluded: `save mine`)", f"""
+        SELECT type, coalesce(ssid, '') AS name, mac, coalesce(vendor, bt_company, '') AS maker,
+               coalesce(device_class, security, '') AS kind, drives, drive_days AS days,
+               spread_km, CAST(first_seen AS DATE) AS first, CAST(last_seen AS DATE) AS last,
+               coalesce(array_to_string(tags, ', '), '') AS tags
+        FROM nets WHERE {follower}
+        ORDER BY drives DESC, spread_km DESC LIMIT {top}""")
+    if n:
+        print("  Your own phone, car or tag will show up here until you add it: "
+              "wd.py save mine my-phone mac=AA:BB:...\n"
+              "  Devices with rotating random addresses rarely do; fixed-address ones can.")
+    return n
+
+
+def check_twins(con, top: int) -> int:
+    n = con.execute("SELECT count(DISTINCT ssid) FROM nets WHERE twin_with IS NOT NULL").fetchone()[0]
+    print_table(con, "Same name, another kind of security within 300 m (possible evil twins or "
+                     "misconfigured APs)", f"""
+        SELECT ssid, string_agg(DISTINCT security, ' / ') AS security,
+               count(*) AS bssids, string_agg(DISTINCT coalesce(vendor, '?'), ', ') AS vendors,
+               round(avg(est_lat), 4) AS lat, round(avg(est_lon), 4) AS lon,
+               CAST(max(last_seen) AS DATE) AS last
+        FROM nets WHERE twin_with IS NOT NULL
+        GROUP BY ssid, round(est_lat, 2), round(est_lon, 2)
+        ORDER BY bssids DESC LIMIT {top}""")
+    return n
+
+
+def check_changes(con, top: int) -> int:
+    n = con.execute("SELECT count(*) FROM nets WHERE ssid_history IS NOT NULL "
+                    "OR security_history IS NOT NULL").fetchone()[0]
+    print_table(con, "Wi-Fi that changed name or kind of security between sightings", f"""
+        SELECT mac, coalesce(array_to_string(ssid_history, ' | '), ssid) AS names,
+               coalesce(array_to_string(security_history, ' / '), '') AS security_changed,
+               coalesce(vendor, '') AS vendor, drives, CAST(last_seen AS DATE) AS last
+        FROM nets WHERE ssid_history IS NOT NULL OR security_history IS NOT NULL
+        ORDER BY security_history IS NULL, drives DESC LIMIT {top}""")
+    return n
+
+
+def watch_hits(con, since_file_id: int | None = None) -> list[tuple]:
+    """(name, words, devices, sightings, last seen) per saved watch; only sightings from files
+    after since_file_id when given."""
+    out = []
+    file_cond = f"AND s.file_id > {int(since_file_id)}" if since_file_id is not None else ""
+    for name, value in con.execute("SELECT name, value FROM saved WHERE kind = 'watch' "
+                                   "ORDER BY name").fetchall():
+        try:
+            where = terms_sql(con, shlex.split(value))
+        except ValueError as e:
+            out.append((name, value, None, None, f"bad filter: {e}"))
+            continue
+        devices, sightings, last = con.execute(f"""
+            SELECT count(DISTINCT s.type || s.mac), count(*), max(s.seen_at)
+            FROM sightings s SEMI JOIN (SELECT type, mac FROM networks WHERE {where}) n
+                 ON n.type = s.type AND n.mac = s.mac
+            WHERE TRUE {file_cond}""").fetchone()
+        out.append((name, value, devices, sightings, last))
+    return out
+
+
+def check_watch(con, top: int) -> int:
+    hits = watch_hits(con)
+    if not hits:
+        print("\n== Watchlist ==\n  Nothing on it. Add one:  wd.py save watch NAME WORDS...  "
+              "(e.g. mac=AA:BB:CC:DD:EE:FF or ssid~\"AXIS\")")
+        return 0
+    print("\n== Watchlist (all time) ==")
+    for name, value, devices, sightings, last in hits:
+        if devices is None:
+            print(f"  {name:<16} {value}   ({last})")
+        else:
+            print(f"  {name:<16} {value:<32} {devices:,} device(s), {sightings:,} sightings, "
+                  f"last {fmt(last) if last else 'never'}")
+    return sum(h[2] or 0 for h in hits)
+
+
+def cmd_check(args):
+    con = connect(args.db)
+    require_networks(con)
+    which = [t.lower() for t in (args.terms or []) if t.lower() in CHECKS]
+    args.terms = [t for t in (args.terms or []) if t.lower() not in CHECKS]
+    where = filter_sql(args, con)
+    con.execute(f"CREATE OR REPLACE TEMP VIEW nets AS SELECT * FROM networks WHERE {where}")
+    if where != "TRUE":
+        print(f"Checking only: {describe_filters(args)}")
+    run = {"new": check_new, "followers": check_followers, "twins": check_twins,
+           "changes": check_changes, "watch": check_watch}
+    for name in which or CHECKS:
+        run[name](con, int(args.top))
+
+
+def ingest_digest(con, first_new_file: int) -> None:
+    """Short summary after an ingest that built: what's new, followers, watchlist hits."""
+    new = con.execute("SELECT count(*), count(tags), count(*) FILTER (WHERE twin_with IS NOT NULL) "
+                      "FROM networks WHERE is_new").fetchone()
+    follower = term_sql(con, "follower")
+    followers = con.execute(f"SELECT count(*) FROM networks WHERE {follower}").fetchone()[0]
+    print(f"\nLatest drive ({latest_drive_label(con)}): {new[0]:,} new devices"
+          + (f", {new[1]:,} matching signatures" if new[1] else "")
+          + (f", {new[2]:,} in possible evil twins" if new[2] else "") + ".")
+    if followers:
+        print(f"Possible followers: {followers:,}  (wd.py check followers)")
+    for name, value, devices, sightings, last in watch_hits(con, first_new_file - 1):
+        if devices:
+            print(f"Watchlist hit: {name} ({value}): {devices:,} device(s), {sightings:,} sightings, "
+                  f"last {fmt(last)}")
+    print("Details: wd.py check")
 
 
 # --------------------------------------------------------------------------- report
@@ -2025,9 +2312,7 @@ def cmd_report(args):
                 FROM tracks WINDOW w AS (PARTITION BY session, node, segment ORDER BY seq)),
             km AS (
                 SELECT session, max(km) AS km FROM (
-                    SELECT session, node, sum(6371 * 2 * asin(sqrt(
-                        pow(sin(radians(lat - plat) / 2), 2) +
-                        cos(radians(plat)) * cos(radians(lat)) * pow(sin(radians(lon - plon) / 2), 2)))) AS km
+                    SELECT session, node, sum({km_between("plat", "plon", "lat", "lon")}) AS km
                     FROM p WHERE plat IS NOT NULL GROUP BY ALL)
                 GROUP BY session)
             SELECT w.id, w.label, w.start_ts AS started, w.end_ts AS ended,
@@ -2049,6 +2334,75 @@ def cmd_report(args):
     if args.map:
         write_map(con, where, args.map, args)
 
+
+
+# --------------------------------------------------------------------------- channels
+
+UNII = [("UNII-1 (36-48)", 36, 48, False), ("UNII-2 DFS (52-64)", 52, 64, True),
+        ("UNII-2e DFS (100-144)", 100, 144, True), ("UNII-3 (149-165)", 149, 165, False)]
+
+
+def cmd_channels(args):
+    """How crowded each Wi-Fi channel is (within the filters, e.g. near=home,300), and the
+    quietest channels to pick for your own access point."""
+    con = connect(args.db)
+    require_networks(con)
+    where = filter_sql(args, con)
+    if where == "TRUE":
+        print("Tip: narrow it to one place, e.g.  wd.py channels near=home,300")
+    else:
+        print(f"Networks matching: {describe_filters(args)}")
+    rows = con.execute(f"""
+        SELECT band, channel, count(*) AS n,
+               count(*) FILTER (WHERE best_rssi >= -70) AS strong
+        FROM networks WHERE type = 'WIFI' AND channel > 0 AND band IS NOT NULL AND {where}
+        GROUP BY ALL""").fetchall()
+    if not rows:
+        sys.exit("No Wi-Fi networks with a channel match those filters.")
+    by = {}
+    for band, ch, n, strong in rows:
+        by.setdefault(band, {})[ch] = (n, strong)
+
+    def load(n, strong):           # strong signals (-70 dBm or better) count double
+        return n + strong
+
+    two = by.get("2.4 GHz", {})
+    if two:
+        print("\n== 2.4 GHz ==")
+        print("  channel  networks  strong  overlap load")
+        scores = {}
+        for ch in range(1, 15):
+            # 20 MHz channels 5 MHz apart: anything within 4 channels overlaps, more if closer
+            score = sum(load(*two[c]) * (1 - abs(c - ch) / 5) for c in two if abs(c - ch) <= 4)
+            scores[ch] = score
+            if ch in two or ch in (1, 6, 11):
+                n, strong = two.get(ch, (0, 0))
+                print(f"  {ch:>7}  {n:>8}  {strong:>6}  {score:>12.1f}")
+        best = min((1, 6, 11), key=lambda c: scores[c])
+        print(f"  Quietest of 1 / 6 / 11 (the non-overlapping ones): channel {best}")
+    five = by.get("5 GHz", {})
+    if five:
+        print("\n== 5 GHz ==")
+        print("  block                   networks  strong  busiest channels")
+        for name, lo, hi, _dfs in UNII:
+            chans = {c: v for c, v in five.items() if lo <= c <= hi}
+            n = sum(v[0] for v in chans.values())
+            strong = sum(v[1] for v in chans.values())
+            busiest = ", ".join(f"{c} ({v[0]})" for c, v in sorted(chans.items(), key=lambda kv: -kv[1][0])[:4])
+            print(f"  {name:<22}  {n:>8}  {strong:>6}  {busiest or '-'}")
+        # Wide (40/80 MHz) networks cover their whole block, not just their primary channel,
+        # so pick the quieter block first, then the emptiest channel in it.
+        blocks = {(name, lo, hi): sum(load(*v) for c, v in five.items() if lo <= c <= hi)
+                  for name, lo, hi, dfs in UNII if not dfs}
+        name, lo, hi = min(blocks, key=blocks.get)
+        mid = (lo + hi) / 2
+        best = min(range(lo, hi + 1, 4), key=lambda c: (load(*five.get(c, (0, 0))), abs(c - mid)))
+        print(f"  Quieter non-DFS block: {name}; its emptiest channel is {best}."
+              "\n  DFS channels (52-144) are often emptier still, if your router supports them.")
+    six = by.get("6 GHz", {})
+    if six:
+        print(f"\n== 6 GHz ==\n  {sum(v[0] for v in six.values())} networks on "
+              f"{len(six)} channels: plenty of room; any preferred scanning channel (5, 21, 37, ...) works.")
 
 
 # --------------------------------------------------------------------------- map
@@ -2165,7 +2519,7 @@ def coverage_area(fixes: list[tuple[float, float]], centre: tuple[float, float],
         xy = [(x, y) for x, y in xy if math.hypot(x, y) <= cutoff]
     hull = convex_hull(xy)
     ring = [(x + pad_m * math.cos(a), y + pad_m * math.sin(a))
-            for x, y in hull for a in (i * math.pi / 6 for i in range(12))]
+            for x, y in hull for a in (i * math.pi / 4 for i in range(8))]
     poly = convex_hull(ring)
     reach = max(math.hypot(x, y) for x, y in xy)
     return [(clat + y / ky, clon + x / kx) for x, y in poly], reach, len(xy)
@@ -2288,21 +2642,49 @@ def group_by_ssid(rows: list[dict], meters: float):
     return singles, groups
 
 
-def add_coverage_shape(poly, color: str, layer, popup_html: str, tooltip: str) -> None:
+class MapData:
+    """Everything a map draws per device, as plain data. The page draws it with Leaflet
+    directly (MAP_DRAW_JS): building a folium object per marker took ~2 ms each, so 15,000
+    devices meant half a minute and a 40+ MB file."""
+
+    def __init__(self):
+        self.popups: list[str] = []
+        self._popup_ix: dict[str, int] = {}
+        self.layers: list[dict] = []
+
+    def popup(self, body: str) -> int:
+        """Store a popup once; a bubble's dot, circle and area share one."""
+        ix = self._popup_ix.get(body)
+        if ix is None:
+            ix = self._popup_ix[body] = len(self.popups)
+            self.popups.append(body)
+        return ix
+
+    def layer(self, fg_name: str, cluster_name: str, color: str, kind: str) -> dict:
+        lay = {"fg": fg_name, "cl": cluster_name, "c": color, "k": kind, "d": [], "s": []}
+        self.layers.append(lay)
+        return lay
+
+    def json(self) -> str:
+        # ensure_ascii and "<\/" keep the data from ever closing the <script> it sits in
+        return json.dumps({"popups": self.popups, "layers": self.layers},
+                          ensure_ascii=True, separators=(",", ":")).replace("</", "<\\/")
+
+
+def ll(la: float, lo: float) -> list[float]:
+    return [round(la, 6), round(lo, 6)]
+
+
+def add_coverage_shape(lay: dict, poly, popup_ix: int, wd_id: str) -> None:
     """The area a network was heard over: light fill, dashed outline, drawn behind its dot."""
-    import folium
-    folium.Polygon(poly, color=color, weight=1.5, dash_array="5 4", fill=True,
-                   fill_color=color, fill_opacity=0.08,
-                   popup=folium.Popup(popup_html, max_width=340),
-                   tooltip=html.escape(tooltip)).add_to(layer)
+    lay["s"].append({"t": "cov", "id": wd_id, "p": popup_ix,
+                     "ll": [[round(a, 5), round(b, 5)] for a, b in poly]})   # ~1 m is plenty
 
 
-def add_ssid_bubble(g: list[dict], color: str, layer, fixes: dict | None = None,
-                    zones=None) -> None:
-    """One shape around every network in a group, with a combined popup. With `fixes`
-    (--coverage) the shape is the area the group was heard over; otherwise a circle
-    around the members' estimated positions."""
-    import folium
+def add_ssid_bubble(data: MapData, lay: dict, g: list[dict], fixes: dict | None = None,
+                    zones=None, wd_id: str = "") -> None:
+    """One circle around every network in a group, with a combined popup, plus (with
+    --coverage) the area the group was heard over."""
     lat = sum(r["est_lat"] for r in g) / len(g)
     lon = sum(r["est_lon"] for r in g) / len(g)
     radius = max(metres(lat, lon, r["est_lat"], r["est_lon"]) for r in g) + 30
@@ -2326,34 +2708,207 @@ def add_ssid_bubble(g: list[dict], color: str, layer, fixes: dict | None = None,
     names = collections.Counter(r["ssid"] or "(hidden)" for r in g)
     label = " + ".join(n for n, _ in names.most_common(3)) + (" + ..." if len(names) > 3 else "")
     n_aps = len({mac_family(r["mac"]) or r["mac"] for r in g})
+    best = max((r["best_rssi"] for r in g if r["best_rssi"] is not None), default=None)
     fields = [
         ("Signatures", ", ".join(tags) if tags else None),
         ("SSID", tally((r["ssid"] or "(hidden)" for r in g), top=6)),
         ("Networks", f"{len(g)} BSSIDs from about {n_aps} access point{'s' if n_aps != 1 else ''}, "
                      f"within {radius:,.0f} m"),
-        ("Heard over", f"up to {reach:,.0f} m from the middle ({n_fix:,} GPS fix{'es' if n_fix != 1 else ''}; "
-         f"shaded area)"
-         if poly else None),
+        ("Heard over", f"up to {reach:,.0f} m from the middle ({n_fix:,} GPS "
+                       f"fix{'es' if n_fix != 1 else ''}; shaded area)" if poly else None),
         ("Security", tally(r["security"] for r in g)),
         ("Maker", tally(r["vendor"] for r in g)),
         ("Bands", tally(r["band"] for r in g)),
         ("WPS", f"{sum(1 for r in g if r['wps'])} of {len(g)}" if any(r["wps"] for r in g) else None),
-        ("Best RSSI", max((r["best_rssi"] for r in g if r["best_rssi"] is not None), default=None)),
+        ("Best RSSI", best),
         ("Sightings", sum(r["n_sightings"] or 0 for r in g)),
         ("First seen", fmt(min(firsts)) if firsts else None),
         ("Last seen", fmt(max(lasts)) if lasts else None),
         ("Wardrives", ", ".join(sessions) if sessions else None),
         ("MACs", ", ".join(macs[:12]) + (f" +{len(macs) - 12} more" if len(macs) > 12 else "")),
     ]
-    body = "<br>".join(f"<b>{k}:</b> {html.escape(str(v))}" for k, v in fields if v not in (None, ""))
-    shape = dict(weight=2, color=color, fill=True, fill_color=color, fill_opacity=0.2,
-                 popup=folium.Popup(body, max_width=340),
-                 tooltip=html.escape(f"{label} ({len(g)} BSSIDs)"))
+    pix = data.popup(popup_html(fields))
     if poly:
-        add_coverage_shape(poly, color, layer, body, f"{label}: heard over this area")
-    folium.Circle([lat, lon], radius=radius, **shape).add_to(layer)
-    folium.CircleMarker([lat, lon], radius=3, weight=0, fill=True, fill_color=color,
-                        fill_opacity=0.9).add_to(layer)
+        add_coverage_shape(lay, poly, pix, wd_id)
+    lay["s"].append({"t": "bub", "id": wd_id, "p": pix, "c": ll(lat, lon), "r": round(radius, 1),
+                     "tip": f"{label} ({len(g)} BSSIDs)"})
+    # [lat, lon, id, label, rssi, n, popup, is_bubble]
+    lay["d"].append(ll(lat, lon) + [wd_id, label, best, len(g), pix, 1])
+
+
+def popup_html(fields) -> str:
+    return "<br>".join(f"<b>{k}:</b> {html.escape(str(v))}" for k, v in fields if v not in (None, ""))
+
+
+# Draws the devices from MapData (runs before MAP_UI_JS, on the same load event).
+MAP_DRAW_JS = r"""
+window.addEventListener("load", function () {
+  var D = __DATA__, P = D.popups;
+  function esc(t) {
+    return String(t).replace(/[&<>"']/g, function (c) {
+      return {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c];
+    });
+  }
+  D.layers.forEach(function (lay) {
+    var fg = window[lay.fg], cl = window[lay.cl], c = lay.c;
+    lay.s.forEach(function (s) {
+      var o = s.t === "cov"
+        ? {color: c, weight: 1.5, dashArray: "5 4", fill: true, fillColor: c, fillOpacity: 0.08}
+        : {color: c, weight: 2, fill: true, fillColor: c, fillOpacity: 0.2, radius: s.r};
+      o.wdId = s.id; o.wdRole = s.t;
+      var l = s.t === "cov" ? L.polygon(s.ll, o) : L.circle(s.c, o);
+      l.bindPopup(P[s.p], {maxWidth: 340});
+      if (s.tip) l.bindTooltip(esc(s.tip));
+      fg.addLayer(l);
+    });
+    var clustered = [];
+    lay.d.forEach(function (d) {      // [lat, lon, id, label, rssi, n, popup, is_bubble]
+      var bub = d[7] === 1;
+      var o = bub ? {radius: 4, weight: 0, fill: true, fillColor: c, fillOpacity: 0.9}
+                  : {radius: 5, weight: 1, color: c, fill: true, fillColor: c, fillOpacity: 0.8};
+      o.wdId = d[2]; o.wdRole = "dot"; o.wdLabel = d[3]; o.wdKind = lay.k; o.wdRssi = d[4]; o.wdN = d[5];
+      var m = L.circleMarker([d[0], d[1]], o).bindPopup(P[d[6]], {maxWidth: 340});
+      if (bub) fg.addLayer(m);
+      else { m.bindTooltip(esc(d[3])); clustered.push(m); }
+    });
+    cl.addLayers(clustered);          // one bulk add: far faster than adding one by one
+  });
+});
+"""
+
+# Click a network to fade the rest; zoom in to list the networks in view.
+MAP_UI_CSS = """<style>
+.wd-panel{background:rgba(255,255,255,.95);padding:6px 8px;border-radius:6px;
+  box-shadow:0 1px 5px rgba(0,0,0,.35);font:12px/1.35 system-ui,sans-serif;width:320px}
+.wd-panel .hint{color:#555}
+.wd-panel ol{list-style:none;margin:4px 0 0;padding:0;max-height:38vh;overflow:auto}
+.wd-panel li{display:flex;gap:6px;align-items:baseline;padding:2px 3px;cursor:pointer;border-radius:3px}
+.wd-panel li:hover{background:#eef}
+.wd-panel li.sel{background:#dde4ff;font-weight:600}
+.wd-panel .sw{width:9px;height:9px;border-radius:2px;flex:none;align-self:center}
+.wd-panel .nm{flex:1 1 auto;min-width:45%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wd-panel .mt{flex:0 1 auto;color:#666;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.wd-panel .clear{float:right;cursor:pointer;color:#33c}
+</style>"""
+
+MAP_UI_JS = r"""
+window.addEventListener("load", function () {   // after folium has built the map and layers
+  var map = __MAP__, LIST_ZOOM = 16, MAX_ROWS = 80;
+  var items = {}, seen = {}, selected = null;
+
+  // Find every tagged dot / area / bubble, remembering its layer group and cluster.
+  function walk(layer, top, cluster) {
+    var id = L.stamp(layer);
+    if (seen[id]) return;
+    seen[id] = true;
+    var o = layer.options || {};
+    if (o.wdId) {
+      var it = items[o.wdId] || (items[o.wdId] = {id: o.wdId, layers: [], dot: null});
+      layer._wdOrig = {opacity: o.opacity, fillOpacity: o.fillOpacity};
+      it.layers.push(layer);
+      if (o.wdRole === "dot") {
+        it.dot = layer; it.top = top; it.cluster = cluster;
+        it.label = o.wdLabel || ""; it.kind = o.wdKind || ""; it.rssi = o.wdRssi;
+        it.n = o.wdN || 1; it.color = o.fillColor;
+      }
+      layer.on("click", function (e) { select(o.wdId); L.DomEvent.stopPropagation(e); });
+    }
+    if (layer.getLayers) {
+      var isCluster = !!layer.zoomToShowLayer;
+      layer.getLayers().forEach(function (c) { walk(c, top || layer, isCluster ? layer : cluster); });
+    }
+  }
+  map.eachLayer(function (l) { walk(l, null, null); });
+
+  // The list of networks in view, once zoomed in close enough.
+  var Panel = L.Control.extend({
+    options: {position: "bottomleft"},
+    onAdd: function () {
+      var d = L.DomUtil.create("div", "wd-panel");
+      L.DomEvent.disableClickPropagation(d);
+      L.DomEvent.disableScrollPropagation(d);
+      return d;
+    }
+  });
+  var panel = new Panel().addTo(map), box = panel.getContainer();
+
+  function style(it, on) {
+    it.layers.forEach(function (l) {
+      if (!l.setStyle || !l._wdOrig) return;
+      var o = l._wdOrig, r = l.options.wdRole;
+      if (on === null) l.setStyle({opacity: o.opacity, fillOpacity: o.fillOpacity});
+      else if (on) {
+        var f = r === "cov" ? 0.22 : r === "dot" ? Math.max(o.fillOpacity, 0.9) : Math.max(o.fillOpacity, 0.25);
+        l.setStyle({opacity: 1, fillOpacity: f});
+        if (l.bringToFront && r !== "cov") l.bringToFront();
+      } else l.setStyle({opacity: (o.opacity == null ? 1 : o.opacity) * 0.12,
+                         fillOpacity: o.fillOpacity * 0.12});
+    });
+  }
+  function select(id) {
+    selected = id;
+    for (var k in items) style(items[k], id === null ? null : k === id);
+    render();
+  }
+  map.on("click", function (e) {
+    // the list redraws on selection, so a click from it can arrive from a removed element
+    var t = e.originalEvent && e.originalEvent.target;
+    if (t && (!t.isConnected || box.contains(t))) return;
+    if (selected) select(null);
+  });
+  document.addEventListener("keydown", function (e) { if (e.key === "Escape" && selected) select(null); });
+
+  function openItem(it) {
+    select(it.id);
+    if (!it.dot) return;
+    if (it.cluster && !it.dot._map) it.cluster.zoomToShowLayer(it.dot, function () { it.dot.openPopup(); });
+    else it.dot.openPopup();
+  }
+
+  function render() {
+    var b = map.getBounds(), rows = [];
+    for (var k in items) {
+      var it = items[k];
+      if (!it.dot || (it.top && !map.hasLayer(it.top))) continue;
+      if (b.contains(it.dot.getLatLng())) rows.push(it);
+    }
+    box.textContent = "";
+    var head = L.DomUtil.create("div", "hint", box);
+    if (selected) {
+      var c = L.DomUtil.create("span", "clear", box.firstChild);
+      c.textContent = "show all";
+      c.addEventListener("click", function (e) { L.DomEvent.stop(e); select(null); });
+    }
+    if (map.getZoom() < LIST_ZOOM) {
+      head.appendChild(document.createTextNode(rows.length + " networks in view. Zoom in to list them; click one to highlight it."));
+      return;
+    }
+    rows.sort(function (a, b2) {
+      if (a.id === selected) return -1;
+      if (b2.id === selected) return 1;
+      return (b2.rssi == null ? -999 : b2.rssi) - (a.rssi == null ? -999 : a.rssi);
+    });
+    head.appendChild(document.createTextNode(rows.length + " networks in view (strongest first)"));
+    var ol = L.DomUtil.create("ol", "", box);
+    rows.slice(0, MAX_ROWS).forEach(function (it) {
+      var li = L.DomUtil.create("li", it.id === selected ? "sel" : "", ol);
+      var sw = L.DomUtil.create("span", "sw", li); sw.style.background = it.color || "#888";
+      var nm = L.DomUtil.create("span", "nm", li); nm.textContent = it.label; nm.title = it.label;
+      var mt = L.DomUtil.create("span", "mt", li);
+      mt.textContent = [it.kind, it.rssi == null ? "" : it.rssi + " dBm",
+                        it.n > 1 ? it.n + " BSSIDs" : ""].filter(Boolean).join(" · ");
+      li.addEventListener("click", function (e) { L.DomEvent.stop(e); openItem(it); });
+    });
+    if (rows.length > MAX_ROWS) {
+      var more = L.DomUtil.create("div", "hint", box);
+      more.textContent = "+" + (rows.length - MAX_ROWS) + " more: zoom in further";
+    }
+  }
+  map.on("moveend zoomend overlayadd overlayremove", render);
+  render();
+  window.wdUI = {select: select, items: items, selected: function () { return selected; }};
+});
+"""
 
 
 def write_map(con, where: str, output: str, args):
@@ -2366,7 +2921,9 @@ def write_map(con, where: str, output: str, args):
     limit = int(args.limit)
     cur = con.execute(f"""
         SELECT type, mac, ssid, security, vendor, bt_company, mfgr_id, channel, band,
-               best_rssi, first_seen, last_seen, n_sightings, wps, sessions, tags, device_class, random_addr, est_lat, est_lon
+               best_rssi, first_seen, last_seen, n_sightings, wps, sessions, tags, device_class,
+               random_addr, est_lat, est_lon, drives, spread_km, twin_with, ssid_history,
+               security_history, is_new
         FROM networks
         WHERE est_lat IS NOT NULL AND {where}
         ORDER BY last_seen DESC NULLS LAST
@@ -2392,6 +2949,7 @@ def write_map(con, where: str, output: str, args):
         m = folium.Map(location=center, zoom_start=14, tiles=args.tiles,
                        attr=args.attr or "custom tiles", prefer_canvas=True)
 
+    m.options["maxZoom"] = 19   # marker clustering needs it, and folium only sets it on tile layers
     group_m = getattr(args, "group_ssid", None)
     singles, ssid_groups = group_by_ssid(rows, group_m) if group_m else (rows, [])
 
@@ -2417,13 +2975,19 @@ def write_map(con, where: str, output: str, args):
     def n_in(cat):
         return len(groups.get(cat, [])) + sum(len(g) for g in bubbles.get(cat, []))
 
+    data = MapData()
+    n_ids = 0
     for cat in sorted(set(groups) | set(bubbles), key=lambda c: -n_in(c)):
         fg = folium.FeatureGroup(name=f"{cat} ({n_in(cat):,})")
         cluster = MarkerCluster(disableClusteringAtZoom=18).add_to(fg)
-        color = COLORS.get(cat, "#555555")
+        fg.add_to(m)
+        lay = data.layer(fg.get_name(), cluster.get_name(), COLORS.get(cat, "#555555"), cat)
         for g in bubbles.get(cat, []):
-            add_ssid_bubble(g, color, fg, fixes, zones)
+            n_ids += 1
+            add_ssid_bubble(data, lay, g, fixes, zones, wd_id=f"g{n_ids}")
         for r in groups.get(cat, []):
+            n_ids += 1
+            wd_id = f"n{n_ids}"
             maker = r["vendor"] if r["type"] == "WIFI" else (
                 r["bt_company"] or (f"ID {r['mfgr_id']}" if r["mfgr_id"] is not None else None))
             fields = [
@@ -2437,6 +3001,13 @@ def write_map(con, where: str, output: str, args):
                 ("Sightings", r["n_sightings"]),
                 ("First seen", fmt(r["first_seen"])), ("Last seen", fmt(r["last_seen"])),
                 ("Wardrives", ", ".join(r["sessions"]) if r["sessions"] else None),
+                ("Drives", f"{r['drives']} over {r['spread_km']:g} km" if (r["drives"] or 0) > 1
+                 and r["spread_km"] is not None else None),
+                ("New", "first seen on the latest drive" if r["is_new"] else None),
+                ("Same name nearby", "with " + " and ".join(r["twin_with"]) + " security"
+                 if r["twin_with"] else None),
+                ("Names seen", " | ".join(r["ssid_history"]) if r["ssid_history"] else None),
+                ("Security seen", " / ".join(r["security_history"]) if r["security_history"] else None),
             ]
             poly = None
             if fixes is not None and fixes.get((r["type"], r["mac"])):
@@ -2447,18 +3018,11 @@ def write_map(con, where: str, output: str, args):
             if poly:
                 fields.append(("Heard over", f"up to {reach:,.0f} m from the dot ({n_fix:,} GPS "
                                              f"fix{'es' if n_fix != 1 else ''}; shaded area)"))
-            body = "<br>".join(f"<b>{k}:</b> {html.escape(str(v))}"
-                               for k, v in fields if v not in (None, ""))
+            pix = data.popup(popup_html(fields))
             if poly:
-                add_coverage_shape(poly, color, fg, body,
-                                   f"{r['ssid'] or r['mac']}: heard over this area")
-            folium.CircleMarker(
-                [r["est_lat"], r["est_lon"]], radius=5, weight=1, color=color,
-                fill=True, fill_color=color, fill_opacity=0.8,
-                popup=folium.Popup(body, max_width=320),
-                tooltip=html.escape(r["ssid"] or r["mac"]),
-            ).add_to(cluster)
-        fg.add_to(m)
+                add_coverage_shape(lay, poly, pix, wd_id)
+            lay["d"].append(ll(r["est_lat"], r["est_lon"]) +
+                            [wd_id, r["ssid"] or f"(hidden) {r['mac']}", r["best_rssi"], 1, pix, 0])
 
     if args.heatmap:
         HeatMap([[r["est_lat"], r["est_lon"]] for r in rows], name="Density heatmap",
@@ -2468,6 +3032,9 @@ def write_map(con, where: str, output: str, args):
         add_routes(con, m, {x for r in rows for x in (r["sessions"] or [])},
                    getattr(args, "zones", []) or [])
     folium.LayerControl(collapsed=False).add_to(m)
+    m.get_root().header.add_child(folium.Element(MAP_UI_CSS))
+    m.get_root().script.add_child(folium.Element(MAP_DRAW_JS.replace("__DATA__", data.json())))
+    m.get_root().script.add_child(folium.Element(MAP_UI_JS.replace("__MAP__", m.get_name())))
     m.save(output)
     extra = (f", {sum(len(g) for g in ssid_groups):,} of them in {len(ssid_groups):,} bubbles"
              if ssid_groups else "")
@@ -2523,13 +3090,12 @@ FORMULA_RE = sql_str("^[=+@\t\r-]")   # leading characters a spreadsheet treats 
 APOS = sql_str("'")
 
 
-def cmd_export(args):
-    con = connect(args.db)
-    require_networks(con)
-    out = Path(args.output).expanduser()
-    fmt_ = args.format or ("geojson" if out.suffix.lower() in (".geojson", ".json") else
-                           "parquet" if out.suffix.lower() == ".parquet" else "csv")
-    query = f"SELECT * FROM networks WHERE {filter_sql(args, con)}"
+def export_networks(con, where: str, out: Path, fmt_: str | None = None) -> tuple[str, int]:
+    """Write the networks matching `where` as CSV, GeoJSON or Parquet (from the extension
+    unless fmt_ is given). Used by `export` and the TUI. Returns (format, rows matched)."""
+    fmt_ = fmt_ or ("geojson" if out.suffix.lower() in (".geojson", ".json") else
+                    "parquet" if out.suffix.lower() == ".parquet" else "csv")
+    query = f"SELECT * FROM networks WHERE {where}"
     if fmt_ == "csv":
         # Anyone can name a network "=HYPERLINK(...)": prefix text that a spreadsheet would
         # run as a formula with ' so it opens as plain text.
@@ -2553,7 +3119,14 @@ def cmd_export(args):
                           "properties": props})
         with open(out, "w", encoding="utf-8") as f:
             json.dump({"type": "FeatureCollection", "features": feats}, f, default=json_default)
-    n = con.execute(f"SELECT count(*) FROM ({query})").fetchone()[0]
+    return fmt_, con.execute(f"SELECT count(*) FROM ({query})").fetchone()[0]
+
+
+def cmd_export(args):
+    con = connect(args.db)
+    require_networks(con)
+    out = Path(args.output).expanduser()
+    fmt_, n = export_networks(con, filter_sql(args, con), out, args.format)
     print(f"Wrote {out} ({fmt_}, {n:,} rows matched)")
 
 
@@ -2595,8 +3168,73 @@ def cmd_forget(args):
     auto_build(con, args)
 
 
+BUILTIN_QUERIES = {
+    "wpa3-by-vendor": ("share of each maker's Wi-Fi with WPA3 (makers with 20+ networks)", """
+        SELECT vendor, count(*) AS total,
+               round(100.0 * count(*) FILTER (WHERE security LIKE '%WPA3%') / count(*), 1) AS pct_wpa3
+        FROM networks WHERE type = 'WIFI' AND vendor IS NOT NULL
+        GROUP BY vendor HAVING total >= 20 ORDER BY pct_wpa3 DESC"""),
+    "open-networks": ("open Wi-Fi names with the most access points", """
+        SELECT ssid, count(*) AS bssids, round(avg(est_lat), 4) AS lat, round(avg(est_lon), 4) AS lon,
+               CAST(max(last_seen) AS DATE) AS last_seen
+        FROM networks WHERE type = 'WIFI' AND security = 'Open' AND ssid IS NOT NULL
+        GROUP BY ssid ORDER BY bssids DESC LIMIT 40"""),
+    "wps-by-vendor": ("makers whose access points still advertise WPS", """
+        SELECT coalesce(vendor, '(unknown)') AS vendor, count(*) FILTER (WHERE wps) AS wps,
+               count(*) AS total, round(100.0 * count(*) FILTER (WHERE wps) / count(*), 1) AS pct
+        FROM networks WHERE type = 'WIFI' GROUP BY 1 HAVING wps > 0 ORDER BY wps DESC"""),
+    "hidden-by-vendor": ("makers of hidden (no SSID) networks", """
+        SELECT coalesce(vendor, '(unknown)') AS vendor, count(*) AS hidden
+        FROM networks WHERE type = 'WIFI' AND ssid IS NULL GROUP BY 1 ORDER BY hidden DESC LIMIT 30"""),
+    "devices-per-drive": ("devices and new devices on each drive", """
+        SELECT coalesce(session, strftime(seen_at, '%Y-%m-%d')) AS drive,
+               min(seen_at) AS started, count(DISTINCT mac) AS devices,
+               count(DISTINCT mac) FILTER (WHERE type = 'WIFI') AS wifi
+        FROM sightings GROUP BY 1 ORDER BY started DESC NULLS LAST LIMIT 30"""),
+    "followers": ("devices on 3+ drives over 1+ km (possible trackers; includes your own)", f"""
+        SELECT type, mac, coalesce(ssid, '') AS name, coalesce(vendor, bt_company) AS maker,
+               device_class, drives, drive_days, spread_km, CAST(last_seen AS DATE) AS last_seen
+        FROM networks WHERE {FOLLOWER_SQL} ORDER BY drives DESC, spread_km DESC"""),
+    "twins": ("same-named Wi-Fi networks with another kind of security within 300 m", """
+        SELECT ssid, security, mac, coalesce(vendor, '(unknown)') AS vendor, twin_with,
+               round(est_lat, 4) AS lat, round(est_lon, 4) AS lon
+        FROM networks WHERE twin_with IS NOT NULL ORDER BY ssid, security"""),
+}
+
+
+def list_queries(con) -> None:
+    print("Built-in queries (wd.py sql @NAME):\n")
+    w = max(len(k) for k in BUILTIN_QUERIES)
+    for k, (descr, _) in BUILTIN_QUERIES.items():
+        print(f"  @{k.ljust(w)}  {descr}")
+    saved = con.execute("SELECT name, value FROM saved WHERE kind = 'query' ORDER BY name").fetchall()
+    if saved:
+        print("\nYour saved queries:\n")
+        for name, value in saved:
+            print(f"  @{name}  {' '.join(value.split())[:90]}")
+    print("\nSave your own:  wd.py save query NAME \"SELECT ...\"")
+
+
+def resolve_query(con, query: str) -> str:
+    """'@name' -> a saved query (yours first) or a built-in one."""
+    q = query.strip()
+    if not q.startswith("@"):
+        return q
+    name = q[1:]
+    mine = saved_get(con, "query", name)
+    if mine:
+        return mine
+    if name in BUILTIN_QUERIES:
+        return BUILTIN_QUERIES[name][1]
+    sys.exit(f"No saved or built-in query @{name}. List them: wd.py sql")
+
+
 def cmd_sql(args):
     con = connect(args.db)
+    if not args.query:
+        list_queries(con)
+        return
+    args.query = resolve_query(con, args.query)
     print_table(con, "result", args.query)
     if args.map:
         require_networks(con)
@@ -2704,6 +3342,16 @@ def main():
     add_map_opts(p)
     p.set_defaults(func=cmd_report)
 
+    p = sub.add_parser("check", help="what's new on the latest drive, possible followers, evil twins, "
+                                     "changed networks, watchlist hits")
+    p.add_argument("--top", type=int, default=20)
+    add_filters(p)
+    p.set_defaults(func=cmd_check)
+
+    p = sub.add_parser("channels", help="how crowded each Wi-Fi channel is, e.g. near=home,300")
+    add_filters(p)
+    p.set_defaults(func=cmd_channels)
+
     p = sub.add_parser("map", help="write an interactive HTML map")
     p.add_argument("-o", "--output", default="map.html")
     add_map_opts(p, standalone=True)
@@ -2725,8 +3373,9 @@ def main():
     p = sub.add_parser("fields", help="list the filter words for report, map and export")
     p.set_defaults(func=cmd_fields)
 
-    p = sub.add_parser("save", help="save a named filter (@name) or place (near=name)")
-    p.add_argument("what", choices=["filter", "place", "list", "rm"])
+    p = sub.add_parser("save", help="save a filter (@name), place (near=name), query (sql @name), "
+                                    "watch (alerts) or mine (your own devices)")
+    p.add_argument("what", choices=list(SAVE_KINDS) + ["list", "rm"])
     p.add_argument("name", nargs="?")
     p.add_argument("value", nargs="*")
     p.set_defaults(func=cmd_save)
@@ -2737,8 +3386,8 @@ def main():
     p.add_argument("-y", "--yes", action="store_true", help="don't ask for confirmation")
     p.set_defaults(func=cmd_forget)
 
-    p = sub.add_parser("sql", help="run a query and print the result")
-    p.add_argument("query")
+    p = sub.add_parser("sql", help="run a query (or @NAME) and print the result; no query lists them")
+    p.add_argument("query", nargs="?", help='"SELECT ..." or @NAME (a saved or built-in query)')
     add_map_opts(p)
     p.set_defaults(func=cmd_sql)
 

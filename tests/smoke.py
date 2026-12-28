@@ -60,6 +60,70 @@ def btclassic_csv(path: Path, start: datetime) -> None:
     path.write_text("\n".join(rows) + "\n")
 
 
+def drives_csvs(folder: Path) -> None:
+    """Three drives on three days, 2+ km apart, with planted findings for `check`."""
+    head = ["WigleWifi-1.4,appRelease=smoke,model=test,release=1,device=ci,display=ci,board=ci,brand=ci",
+            "MAC,SSID,AuthMode,FirstSeen,Channel,RSSI,CurrentLatitude,CurrentLongitude,"
+            "AltitudeMeters,AccuracyMeters,Type"]
+    places = [(51.50, -0.12), (51.52, -0.10), (51.48, -0.15)]
+    for day, (la, lo) in enumerate(places):
+        t = datetime(2026, 7, 1 + day, 18, 0)
+        rows = list(head)
+
+        def add(mac, ssid, auth, ch, rssi, dla=0.0, dlo=0.0, typ="WIFI", k=0):
+            ts = t + timedelta(minutes=k)
+            rows.append(f"{mac},{ssid},{auth},{ts:%Y-%m-%d %H:%M:%S},{ch},{rssi},"
+                        f"{la + dla:.6f},{lo + dlo:.6f},20,5,{typ}")
+        for k in range(3):                                   # follow the car everywhere
+            add("C0:FF:EE:11:22:33", "Tile", "Misc [LE]", 0, -55, k * 1e-4, 0, "BLE", k)
+            add("AA:BB:CC:00:11:22", "My Pixel", "Misc [LE]", 0, -40, k * 1e-4, 0, "BLE", k)
+        if day == 0:                                         # evil-twin pair at the first place
+            add("10:00:00:00:00:01", "Cafe", "[WPA2-PSK-CCMP][ESS]", 6, -50, 0.0002, 0)
+            add("20:00:00:00:00:02", "Cafe", "[ESS]", 6, -52, 0.0003, 0)
+            add("30:00:00:00:00:03", "OldName", "[WPA2-PSK-CCMP][ESS]", 1, -60, 0.0005, 0)
+            add("40:00:00:00:00:04", "Shop", "[WPA2-PSK-CCMP][ESS]", 11, -65, 0.0006, 0)
+        if day == 1:                                         # the same APs, changed (seen 2 km away)
+            add("30:00:00:00:00:03", "NewName", "[WPA2-PSK-CCMP][ESS]", 1, -60)
+            add("40:00:00:00:00:04", "Shop", "[ESS]", 11, -65)
+        if day == 2:
+            add("50:00:00:00:00:05", "BrandNew", "[WPA3-SAE-CCMP][ESS]", 36, -45)
+        for i in range(12):                                  # background, mostly on channel 6 / 36
+            add(f"60:00:00:00:{day:02X}:{i:02X}", f"Home{day}{i}", "[WPA2-PSK-CCMP][ESS]",
+                [6, 6, 6, 1, 11, 36, 36, 44, 149, 6, 11, 6][i], -60 - i, i * 1e-4, 0)
+        (folder / f"drive{day + 1}.csv").write_text("\n".join(rows) + "\n")
+
+
+def checks(tmp: Path) -> None:
+    d = tmp / "checks"
+    d.mkdir()
+    drives_csvs(d)
+    run("save", "mine", "my-phone", "mac=AA:BB:CC:00:11:22", cwd=d)
+    run("save", "watch", "the-tag", "mac=C0:FF:EE:11:22:33", cwd=d)
+    out = run("ingest", str(d), cwd=d, expect="Watchlist hit: the-tag")
+    assert "Possible followers: 1" in out, "expected exactly one follower (the Tile; the phone is mine)"
+    out = run("check", cwd=d)
+    for want in ["Tile", "BrandNew", "Cafe", "OldName | NewName", "password / open", "the-tag"]:
+        if want not in out:
+            sys.exit(f"FAILED: check output lacks {want!r}")
+    if "My Pixel" in out.split("Possible followers")[1].split("==")[1]:
+        sys.exit("FAILED: a device saved as mine was listed as a follower")
+    run("report", "follower", cwd=d, expect="Filtered to 1 devices")
+    run("report", "twin", cwd=d, expect="Filtered to 2 devices")
+    run("report", "changed", cwd=d, expect="Filtered to 2 devices")
+    run("report", "new", "type=wifi", cwd=d, expect="Filtered to 13 devices")
+    run("report", "mine", cwd=d, expect="Filtered to 1 devices")
+    run("report", "drives=3..", "spread=1..", cwd=d, expect="Filtered to 2 devices")
+    run("check", "followers", "type=ble", cwd=d, expect="Possible followers")
+    out = run("channels", cwd=d)
+    if "Quietest of 1 / 6 / 11" not in out or "channel 6" in out.split("Quietest of")[1].split("\n")[0]:
+        sys.exit("FAILED: channels should not pick the crowded channel 6")
+    run("sql", cwd=d, expect="@wpa3-by-vendor")
+    run("sql", "@followers", cwd=d, expect="Tile")
+    run("save", "query", "cafes", "SELECT ssid, security FROM networks WHERE ssid = 'Cafe'", cwd=d)
+    run("sql", "@cafes", cwd=d, expect="Cafe")
+    run("map", "follower", "--coverage", "-o", "f.html", cwd=d, expect="1 devices")
+
+
 def main() -> None:
     start = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
     with tempfile.TemporaryDirectory() as tmp:
@@ -88,6 +152,7 @@ def main() -> None:
         run("sql", "SELECT type, count(*) FROM networks GROUP BY ALL", cwd=d)
         run("fields", cwd=d)
         run("forget", "btc_0001", "-y", cwd=d, expect="Forgot 1")
+        checks(d)
 
         # Checks on the outputs
         csv = (d / "e.csv").read_text()
@@ -102,6 +167,8 @@ def main() -> None:
         cov = (d / "m3.html").read_text()
         if "L.polygon(" not in cov or "Heard over" not in cov:
             sys.exit("FAILED: --coverage drew no coverage areas")
+        if "wdUI" not in cov or "wd-panel" not in cov:
+            sys.exit("FAILED: the map is missing the selection / list script")
 
     # The TUI module at least imports and finds its entry point (needs textual)
     sys.path.insert(0, str(ROOT))
