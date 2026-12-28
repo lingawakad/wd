@@ -284,6 +284,8 @@ BT_APPEARANCE = {
 def connect(db: str) -> duckdb.DuckDBPyConnection:
     con = duckdb.connect(db)
     con.execute(SCHEMA)
+    # when `forget --bench` dropped a file's rows (the record stays so re-ingesting skips it)
+    con.execute("ALTER TABLE files ADD COLUMN IF NOT EXISTS forgotten TIMESTAMP")
     if con.execute("SELECT count(*) FROM bt_appearance").fetchone()[0] != len(BT_APPEARANCE):
         con.execute("DELETE FROM bt_appearance")
         con.executemany("INSERT INTO bt_appearance VALUES (?, ?)", sorted(BT_APPEARANCE.items()))
@@ -369,8 +371,10 @@ def fmt(v) -> str:
 
 def print_table(con, title: str, query: str, params=None):
     cur = con.execute(query, params or [])
-    cols = [d[0] for d in cur.description]
-    rows = cur.fetchall()
+    print_rows(title, [d[0] for d in cur.description], cur.fetchall())
+
+
+def print_rows(title: str, cols: list, rows: list):
     print(f"\n== {title} ==")
     if not rows:
         print("  (none)")
@@ -512,52 +516,121 @@ def first_line(p: Path) -> str:
         return f.readline().lstrip("\ufeff").strip()
 
 
+BTC_COLUMNS = {
+    1: ["ts_utc", "mac", "name", "cod", "rssi", "scan", "timed"],
+    2: ["ts_utc", "mac", "name", "cod", "rssi", "scan", "timed", "ms", "lat", "lon", "acc_m"],
+}
+
+
 def import_btclassic(con, p: Path, digest: str, header: str) -> int:
-    """Bluetooth Classic log from an ESP32 logger (first line '#wd-btclassic-1,node=...').
-    No GPS in the file: `build` places each sighting on your OUI SPY route by time."""
+    """Bluetooth Classic log from the CYD logger (first line '#wd-btclassic-N,node=...').
+
+    Format 2 adds the logger's own GPS position per row (lat, lon, acc_m), and the time
+    since boot (ms) with '#clock,ms=...,epoch=...' lines marking when its clock was set,
+    so rows logged before that get their times back. Rows without a position are placed
+    on your OUI SPY route by `build`."""
     meta = dict(x.split("=", 1) for x in header.split(",")[1:] if "=" in x)
     node = meta.get("node")
-    src = (f"read_csv({sql_str(p)}, skip=1, header=true, delim=',', quote='\"', "
-           "null_padding=true, ignore_errors=true, columns={'ts_utc': 'VARCHAR', 'mac': 'VARCHAR', "
-           "'name': 'VARCHAR', 'cod': 'VARCHAR', 'rssi': 'VARCHAR', 'scan': 'VARCHAR', "
-           "'timed': 'VARCHAR'})")
+    try:
+        version = int(header.split(",")[0].rsplit("-", 1)[1])
+    except (IndexError, ValueError):
+        version = 1
+    cols = BTC_COLUMNS.get(version, BTC_COLUMNS[2])
+
+    # Parse with Python's csv module (the logs are small) and hand DuckDB a clean file:
+    # DuckDB's CSV sniffer can't cope with the mix of '#' lines of different widths,
+    # especially in a log with no device rows yet.
+    clocks = []                                   # (ms, epoch) when the clock was set
+    rows = []
+    with open(p, encoding="utf-8", errors="replace", newline="") as f:
+        for rec in csv.reader(f):
+            if not rec or rec == [""]:
+                continue
+            first = rec[0]
+            if first.startswith("#clock"):
+                kv = dict(x.split("=", 1) for x in rec[1:] if "=" in x)
+                try:
+                    clocks.append((int(kv["ms"]), int(kv["epoch"])))
+                except (KeyError, ValueError):
+                    pass
+                continue
+            if first.startswith("#") or first == "ts_utc":
+                continue
+            rows.append((rec + [""] * len(cols))[:len(cols)])
+
+    has = set(cols)
+    ms = "TRY_CAST(nullif(ms, '') AS BIGINT)" if "ms" in has else "NULL"
+    lat = "TRY_CAST(nullif(lat, '') AS DOUBLE)" if "lat" in has else "NULL"
+    lon = "TRY_CAST(nullif(lon, '') AS DOUBLE)" if "lon" in has else "NULL"
+    acc = "TRY_CAST(nullif(acc_m, '') AS DOUBLE)" if "acc_m" in has else "NULL"
+    # untimed rows: the first clock mark after them gives the time
+    if clocks:
+        cms, cep = min(clocks)
+        rebuilt = f"to_timestamp({int(cep)} - ({int(cms)} - {ms}) / 1000.0)::TIMESTAMP"
+        untimed_ts = f"CASE WHEN {ms} IS NOT NULL AND {ms} <= {int(cms)} THEN {rebuilt} END"
+    else:
+        untimed_ts = "NULL"
+
+    clean = CACHE / f"btclassic-{digest[:16]}.csv"
     con.begin()
     try:
         fid = con.execute("SELECT nextval('file_seq')").fetchone()[0]
-        con.execute(f"""
-            INSERT INTO sightings (file_id, mac, ssid, auth_mode, seen_at, rssi, type, node, source, cod)
-            SELECT {fid}, upper(trim(mac)), nullif(name, ''), 'Classic [BT]',
-                   CASE WHEN timed = '1' THEN TRY_CAST(replace(replace(ts_utc, 'T', ' '), 'Z', '') AS TIMESTAMP) END,
-                   TRY_CAST(nullif(rssi, '') AS INTEGER), 'BT', {sql_str(node) if node else 'NULL'},
-                   'btclassic',
-                   CASE WHEN cod ILIKE '0x%' THEN TRY_CAST(cod AS INTEGER)
-                        ELSE TRY_CAST(nullif(cod, '') AS INTEGER) END
-            FROM {src} WHERE nullif(trim(mac), '') IS NOT NULL""")
-        n, untimed = con.execute("SELECT count(*), count(*) FILTER (WHERE seen_at IS NULL) "
-                                 "FROM sightings WHERE file_id = ?", [fid]).fetchone()
-        con.execute("INSERT INTO files VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        if rows:
+            clean.parent.mkdir(parents=True, exist_ok=True)
+            with open(clean, "w", encoding="utf-8", newline="") as f:
+                w = csv.writer(f)
+                w.writerow(cols)
+                w.writerows(rows)
+            colspec = "{" + ", ".join(f"'{c}': 'VARCHAR'" for c in cols) + "}"
+            src = (f"read_csv({sql_str(clean)}, header=true, delim=',', quote='\"', escape='\"', "
+                   f"auto_detect=false, columns={colspec})")
+            con.execute(f"""
+                INSERT INTO sightings (file_id, mac, ssid, auth_mode, seen_at, rssi, lat, lon, acc_m,
+                                       type, node, source, cod)
+                SELECT {fid}, upper(trim(mac)), nullif(name, ''), 'Classic [BT]',
+                       CASE WHEN timed = '1'
+                            THEN TRY_CAST(replace(replace(ts_utc, 'T', ' '), 'Z', '') AS TIMESTAMP)
+                            ELSE {untimed_ts} END,
+                       TRY_CAST(nullif(rssi, '') AS INTEGER),
+                       {lat}, {lon},
+                       CASE WHEN {lat} IS NOT NULL THEN coalesce({acc}, 10) END,  -- marks "own GPS"
+                       'BT', {sql_str(node) if node else 'NULL'}, 'btclassic',
+                       CASE WHEN cod ILIKE '0x%' THEN TRY_CAST(cod AS INTEGER)
+                            ELSE TRY_CAST(nullif(cod, '') AS INTEGER) END
+                FROM {src} WHERE nullif(trim(mac), '') IS NOT NULL""")
+        n, untimed, located = con.execute(
+            "SELECT count(*), count(*) FILTER (WHERE seen_at IS NULL), count(lat) "
+            "FROM sightings WHERE file_id = ?", [fid]).fetchone()
+        con.execute("INSERT INTO files (file_id, path, sha256, format, model, app_release, imported_at, n_rows) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     [fid, str(p), digest, header.split(",")[0].lstrip("#"), node, None, datetime.now(), n])
         con.commit()
     except duckdb.Error as e:
         con.rollback()
         print(f"  error importing {p}: {e}")
         return 0
-    print(f"  {n:>9,} rows  {p}  [Bluetooth Classic log{', ' + node if node else ''}"
-          f"{f', {untimed:,} before the clock was set (can' + chr(39) + 't be placed)' if untimed else ''}]")
+    finally:
+        clean.unlink(missing_ok=True)
+    notes = [x for x in [node, f"{located:,} with GPS" if located else "",
+                         f"{untimed:,} with no time (can't be placed)" if untimed else "",
+                         "no devices heard" if not n else ""] if x]
+    print(f"  {n:>9,} rows  {p}  [Bluetooth Classic log{', ' + ', '.join(notes) if notes else ''}]")
     return n
 
 
 def locate_by_route(con, max_gap_s: float = 60.0) -> None:
-    """Place sightings that have a time but no GPS (Bluetooth Classic logs) on the
+    """Place Bluetooth Classic sightings that have a time but no GPS of their own on the
     nearest OUI SPY route point in time, if one is within max_gap_s. Redone on every
-    build, so routes imported later are used too."""
-    con.execute("UPDATE sightings SET lat = NULL, lon = NULL WHERE source = 'btclassic'")
+    build, so routes imported later are used too. Rows with the logger's own GPS (acc_m
+    set) are never touched."""
+    con.execute("UPDATE sightings SET lat = NULL, lon = NULL "
+                "WHERE source = 'btclassic' AND acc_m IS NULL")
     if not con.execute("SELECT count(*) FROM tracks WHERE ts IS NOT NULL").fetchone()[0]:
         return
     con.execute("""
         CREATE OR REPLACE TEMP TABLE route_loc AS
         WITH s AS (SELECT rowid AS rid, seen_at FROM sightings
-                   WHERE source = 'btclassic' AND seen_at IS NOT NULL),
+                   WHERE source = 'btclassic' AND acc_m IS NULL AND seen_at IS NOT NULL),
         tr AS (SELECT ts, lat, lon FROM tracks WHERE ts IS NOT NULL),
         before AS (SELECT s.rid, s.seen_at, t.ts AS t1, t.lat AS la1, t.lon AS lo1
                    FROM s ASOF LEFT JOIN tr t ON s.seen_at >= t.ts),
@@ -689,7 +762,8 @@ def import_ouispy(con, p: Path, digest: str, existing_fid=None) -> int:
                              epoch_or_iso(w_.get("end")), fid, json.dumps(w_)])
         n_track = import_tracks(con, data.get("tracks"), tmp)
         if existing_fid is None:
-            con.execute("INSERT INTO files VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            con.execute("INSERT INTO files (file_id, path, sha256, format, model, app_release, imported_at, n_rows) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                         [fid, str(p), digest, f"oui-spy-wardrive v{data.get('version', '?')}",
                          "OUI SPY Recon", None, datetime.now(), n])
         con.commit()
@@ -780,7 +854,8 @@ def cmd_ingest(args):
                         f"SELECT {fid}, {', '.join(exprs)}, NULL, NULL, 'wigle' "
                         f"FROM {src} WHERE nullif(trim(\"MAC\"), '') IS NOT NULL")
             n = con.execute("SELECT count(*) FROM sightings WHERE file_id = ?", [fid]).fetchone()[0]
-            con.execute("INSERT INTO files VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            con.execute("INSERT INTO files (file_id, path, sha256, format, model, app_release, imported_at, n_rows) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                         [fid, str(p), digest, fmt_ver, meta.get("model"),
                          meta.get("appRelease"), datetime.now(), n])
             con.commit()
@@ -921,7 +996,8 @@ def import_rayhunter(con, p: Path, digest: str, existing_fid, offset) -> int:
                 n_rows, n_alerts = ray_store_report(con, name, fid, text, offset)
                 summary.append(f"{n_rows:,} report rows, {n_alerts:,} alerts")
         if existing_fid is None:
-            con.execute("INSERT INTO files VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            con.execute("INSERT INTO files (file_id, path, sha256, format, model, app_release, imported_at, n_rows) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                         [fid, str(p), digest, "rayhunter", "Rayhunter", None, datetime.now(), 0])
         con.commit()
     except (ValueError, duckdb.Error) as e:
@@ -1658,10 +1734,7 @@ WHERE lat IS NOT NULL AND lon IS NOT NULL AND NOT (lat = 0 AND lon = 0)
 GROUP BY ALL;
 
 CREATE OR REPLACE TEMP TABLE x_latest AS            -- the drive that started last
-SELECT drive FROM (SELECT coalesce(session, strftime(seen_at, '%Y-%m-%d')) AS drive,
-                          min(seen_at) AS t0
-                   FROM sightings WHERE seen_at IS NOT NULL GROUP BY 1)
-ORDER BY t0 DESC LIMIT 1;
+SELECT drive FROM x_drive ORDER BY t0 DESC LIMIT 1; -- (located rows only: a bench test isn't one)
 
 CREATE OR REPLACE TEMP TABLE x_places AS
 SELECT type, mac, count(*) AS drives, count(DISTINCT CAST(t0 AS DATE)) AS drive_days,
@@ -2054,9 +2127,12 @@ CHECKS = ["new", "followers", "twins", "changes", "watch"]
 
 
 def latest_drive_label(con) -> str:
+    # matches x_latest: only located sightings make a drive, so a bench test doesn't count
     r = con.execute("""
         SELECT coalesce(session, strftime(seen_at, '%Y-%m-%d')) AS drive, min(seen_at) AS t0
-        FROM sightings WHERE seen_at IS NOT NULL GROUP BY 1 ORDER BY t0 DESC LIMIT 1""").fetchone()
+        FROM sightings
+        WHERE seen_at IS NOT NULL AND lat IS NOT NULL AND lon IS NOT NULL AND NOT (lat = 0 AND lon = 0)
+        GROUP BY 1 ORDER BY t0 DESC LIMIT 1""").fetchone()
     return f"{r[0]}, started {fmt(r[1])}" if r else "none"
 
 
@@ -3336,13 +3412,120 @@ def cmd_tui(args):
     wd_tui.run(sys.modules[__name__], args.db, args.theme)
 
 
+def bench_recordings(con, min_devices: int, min_move_m: float) -> list:
+    """Recordings that look like bench tests: fewer than min_devices devices heard, or no more
+    than min_move_m of movement (or no location at all). A recording is an OUI SPY session
+    (one export can hold several), or a whole file for logs without sessions (WiGLE, the CYD).
+    Rayhunter recordings are never included. Movement is measured across the 5th-95th
+    percentile of positions, so a single GPS jump doesn't count as going somewhere."""
+    locate_by_route(con)                    # CYD rows from a real drive count as located
+    span = lambda: km_between("la0", "lo0", "la1", "lo1")
+    q = lambda grp, pts, dev, extra: f"""
+        WITH pts AS ({pts}),
+        span AS (SELECT {grp} AS k, quantile_cont(lat, 0.05) AS la0, quantile_cont(lat, 0.95) AS la1,
+                        quantile_cont(lon, 0.05) AS lo0, quantile_cont(lon, 0.95) AS lo1
+                 FROM pts GROUP BY 1),
+        dev AS ({dev})
+        {extra}"""
+    good = "lat IS NOT NULL AND lon IS NOT NULL AND NOT (lat = 0 AND lon = 0)"
+    sessions = con.execute(q(
+        "session",
+        f"""SELECT session, lat, lon FROM sightings WHERE session IS NOT NULL AND {good}
+            UNION ALL SELECT session, lat, lon FROM tracks WHERE {good}""",
+        """SELECT session AS k, count(DISTINCT type || mac) AS n, min(seen_at) AS t0
+           FROM sightings WHERE session IS NOT NULL GROUP BY 1""",
+        f"""SELECT 'session' AS kind, r.k, coalesce(dev.n, 0) AS devices,
+                   round(1000 * {span()}) AS moved_m,
+                   coalesce(dev.t0, (SELECT min(ts) FROM tracks t WHERE t.session = r.k), w.start_ts) AS t0,
+                   coalesce(w.label, r.k) AS name
+            FROM (SELECT session AS k FROM sightings WHERE session IS NOT NULL
+                  UNION SELECT session FROM tracks WHERE session IS NOT NULL
+                  UNION SELECT id FROM wardrives) r
+            LEFT JOIN dev USING (k) LEFT JOIN span USING (k) LEFT JOIN wardrives w ON w.id = r.k""")).fetchall()
+    files = con.execute(q(
+        "file_id",
+        f"SELECT file_id, lat, lon FROM sightings WHERE session IS NULL AND {good}",
+        """SELECT file_id AS k, count(DISTINCT type || mac) AS n, min(seen_at) AS t0
+           FROM sightings WHERE session IS NULL GROUP BY 1""",
+        f"""SELECT 'file' AS kind, f.file_id, coalesce(dev.n, 0), round(1000 * {span()}),
+                   coalesce(dev.t0, f.imported_at), f.path
+            FROM files f LEFT JOIN dev ON dev.k = f.file_id LEFT JOIN span ON span.k = f.file_id
+            WHERE f.format NOT ILIKE 'rayhunter%' AND f.forgotten IS NULL
+              AND NOT EXISTS (SELECT 1 FROM sightings s WHERE s.file_id = f.file_id AND s.session IS NOT NULL)
+              AND NOT EXISTS (SELECT 1 FROM wardrives w WHERE w.file_id = f.file_id)
+              AND (dev.n IS NOT NULL OR f.n_rows = 0)""")).fetchall()
+    out = []
+    for kind, key, n, moved, t0, name in sessions + files:
+        why = [w for w in ["few devices" if n < min_devices else "",
+                           "no location" if moved is None else
+                           "didn't move" if moved <= min_move_m else ""] if w]
+        if why:
+            out.append((kind, key, n, moved, t0, name, ", ".join(why)))
+    return sorted(out, key=lambda r: (r[4] is None, r[4] or datetime.min))
+
+
+def cmd_forget_bench(con, args) -> None:
+    rows = bench_recordings(con, args.min_devices, args.min_move)
+    if not rows:
+        sys.exit(f"No recordings with under {args.min_devices} devices or "
+                 f"{args.min_move:g} m of movement. Nothing to do.")
+    print_rows(f"Recordings that look like bench tests (< {args.min_devices} devices, or "
+               f"<= {args.min_move:g} m moved)",
+               ["started", "devices", "moved", "why", "recording"],
+               [(fmt(t0) if t0 else "", n, "" if m is None else f"{m:,.0f} m", why,
+                 f"OUI SPY session {name}" if kind == "session"
+                 else f"{Path(name).parent.name}/{Path(name).name}")
+                for kind, key, n, m, t0, name, why in rows])
+    if not args.yes:
+        if input(f"Forget these {len(rows)} recording(s)? [y/N] ").strip().lower() not in ("y", "yes"):
+            sys.exit("Nothing changed.")
+    ses = [r[1] for r in rows if r[0] == "session"]
+    fids = [r[1] for r in rows if r[0] == "file"]
+    con.begin()
+    touched = set(fids)
+    if ses:
+        marks = ", ".join("?" for _ in ses)
+        touched |= {r[0] for r in con.execute(
+            f"SELECT DISTINCT file_id FROM sightings WHERE session IN ({marks}) "
+            f"UNION SELECT file_id FROM wardrives WHERE id IN ({marks})", ses + ses).fetchall()}
+        con.execute(f"DELETE FROM sightings WHERE session IN ({marks})", ses)
+        con.execute(f"DELETE FROM tracks WHERE session IN ({marks})", ses)
+        con.execute(f"DELETE FROM wardrives WHERE id IN ({marks})", ses)
+    if fids:
+        marks = ", ".join("?" for _ in fids)
+        con.execute(f"DELETE FROM sightings WHERE file_id IN ({marks})", fids)
+        con.execute(f"UPDATE files SET forgotten = now() WHERE file_id IN ({marks})", fids)
+    # The file records stay, with their new row counts, so ingesting the same card or
+    # export again skips them instead of bringing the bench tests back.
+    for fid in touched - {None}:
+        con.execute("UPDATE files SET n_rows = (SELECT count(*) FROM sightings WHERE file_id = ?) "
+                    "WHERE file_id = ?", [fid, fid])
+    con.commit()
+    print(f"Forgot {len(rows)} recording(s). Their files stay listed as imported, so "
+          "ingesting them again won't bring them back.")
+    auto_build(con, args)
+
+
 def cmd_forget(args):
     """Remove imported files (and their rows) whose path contains a pattern."""
     con = connect(args.db)
+    if args.bench:
+        if args.patterns or args.format:
+            sys.exit("forget: --bench works on its own, without path patterns or --format.")
+        return cmd_forget_bench(con, args)
+    if not args.patterns and not args.format:
+        sys.exit("forget: give part of a file path (wd.py report lists imported files), "
+                 "--format (e.g. rayhunter), or --bench.")
     pats = list(args.patterns)
-    where = " OR ".join("contains(path, ?)" for _ in pats)
-    rows = con.execute(f"SELECT file_id, path, format, n_rows FROM files WHERE {where} ORDER BY file_id",
-                       pats).fetchall()
+    conds, params = [], []
+    if pats:
+        conds.append("(" + " OR ".join("contains(path, ?)" for _ in pats) + ")")
+        params += pats
+    if args.format:
+        conds.append("contains(lower(format), lower(?))")
+        params.append(args.format)
+    rows = con.execute(f"SELECT file_id, path, format, n_rows FROM files WHERE {' AND '.join(conds)} "
+                       "ORDER BY file_id", params).fetchall()
     if not rows:
         sys.exit("No imported files match. `python wd.py report` lists what's been imported.")
     for fid, path, fmt, n in rows:
@@ -3352,7 +3535,17 @@ def cmd_forget(args):
             sys.exit("Nothing changed.")
     ids = [r[0] for r in rows]
     marks = ", ".join("?" for _ in ids)
+    # Rayhunter alerts and GPS are keyed by recording name, not file: the names of the
+    # recordings these files hold, and of separate GPS files (NAME-gps.ndjson)
+    rec_names = {r[0] for r in con.execute(
+        f"SELECT name FROM ray_recordings WHERE file_id IN ({marks})", ids).fetchall()}
+    rec_names |= {Path(path).name.split(".")[0].removesuffix("-gps")
+                  for _, path, fmt, _ in rows if fmt and fmt.lower().startswith("rayhunter")}
     con.begin()
+    if rec_names:
+        nm = ", ".join("?" for _ in rec_names)
+        for t in ("ray_alerts", "ray_gps"):
+            con.execute(f"DELETE FROM {t} WHERE recording IN ({nm})", list(rec_names))
     for t in ("sightings", "ray_alerts", "ray_gps", "ray_recordings"):
         has = con.execute("SELECT 1 FROM information_schema.columns WHERE table_name = ? "
                           "AND column_name = 'file_id'", [t]).fetchone()
@@ -3576,9 +3769,18 @@ def main():
     p.add_argument("value", nargs="*")
     p.set_defaults(func=cmd_save)
 
-    p = sub.add_parser("forget", help="remove imported files (and their rows) by part of their path")
+    p = sub.add_parser("forget", help="remove imported files (and their rows) by part of their path, "
+                                      "or bench tests with --bench")
     p.add_argument("--no-build", action="store_true", help="don't rebuild the networks table afterwards")
-    p.add_argument("patterns", nargs="+", help="e.g. OUI-SPY_wardrive_20261216")
+    p.add_argument("patterns", nargs="*", help="e.g. OUI-SPY_wardrive_20261216")
+    p.add_argument("--format", metavar="NAME",
+                   help="only files of this kind: rayhunter, wigle, oui-spy, btclassic")
+    p.add_argument("--bench", action="store_true",
+                   help="forget recordings with few devices or no movement (you confirm the list)")
+    p.add_argument("--min-devices", type=int, default=10, metavar="N",
+                   help="with --bench: fewer devices than this counts as a test (default 10)")
+    p.add_argument("--min-move", type=float, default=200, metavar="METRES",
+                   help="with --bench: moving no more than this counts as a test (default 200)")
     p.add_argument("-y", "--yes", action="store_true", help="don't ask for confirmation")
     p.set_defaults(func=cmd_forget)
 

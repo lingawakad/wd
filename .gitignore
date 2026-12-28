@@ -9,6 +9,7 @@
 *.ndjson
 *.zip
 *.apk
+config.h          # CYD sketch settings: Wi-Fi passwords
 
 # Python / tooling
 __pycache__/

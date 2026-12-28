@@ -36,6 +36,17 @@ python wd.py sql                         # list built-in queries; run one with: 
 python wd.py sql "SELECT ..."            # or your own
 ```
 
+### Removing data
+
+```bash
+python wd.py forget OUI-SPY_wardrive_    # files whose path contains this (re-ingesting brings them back)
+python wd.py forget --format rayhunter   # every file of one kind: rayhunter, wigle, oui-spy, btclassic
+python wd.py forget --bench              # bench tests: under 10 devices, or moved 200 m or less
+python wd.py forget --bench --min-devices 5 --min-move 100
+```
+
+Each command lists what it will remove and asks before changing anything (`-y` skips the question). `--bench` works per drive: an OUI SPY export holding several drives loses only the test ones. Logs without drive IDs (WiGLE, the CYD) count as one drive per file. Movement is measured across the middle 90% of positions, so a single GPS jump doesn't count as going somewhere, and logs with no location count as not moving. Bench tests stay listed as imported, so ingesting the same card or export again doesn't bring them back. Rayhunter recordings are never included in `--bench`.
+
 ### Map basemap
 
 Opened straight from disk (`file://`), the map usually shows grey "access blocked" squares instead of the OpenStreetMap basemap. OSM's tile servers refuse requests that don't send a Referer, and pages opened from disk don't send one. You can fix this in one of three ways:
@@ -305,9 +316,12 @@ Re-importing a recording, for example a newer download of one still in progress,
 
 ### Bluetooth Classic logs
 
-`ingest` also reads Bluetooth Classic (BR/EDR) logs whose first line starts with `#wd-btclassic-1`. Phones' and the OUI SPY boards' BLE scans don't see Classic devices: car stereos, older headsets and speakers, OBD dongles, some printers. The logger that writes these, an ESP32 sketch, isn't published yet. The format is a CSV with the columns `ts_utc,mac,name,cod,rssi,scan,timed` under that first line.
+`ingest` also reads Bluetooth Classic (BR/EDR) logs whose first line starts with `#wd-btclassic-`. Phones' and the OUI SPY boards' BLE scans don't see Classic devices: car stereos, older headsets and speakers, OBD dongles, some printers. The logger that writes these, an ESP32 sketch for the CYD, isn't published yet. Two versions of the format are read:
 
-The logs have no GPS. `build` places each sighting on your OUI SPY route: the nearest route point in time, if one is within 60 seconds. Sightings outside a recorded route, or with no timestamp, stay unlocated.
+- **Format 1:** `ts_utc,mac,name,cod,rssi,scan,timed`. There's no position, so `build` places each sighting on your OUI SPY route: the nearest route point in time, if one is within 60 seconds.
+- **Format 2** adds `ms,lat,lon,acc_m`: the logger's own GPS position per row (when it had a fix), and the time since the logger started. Lines like `#clock,ms=60000,epoch=1796988600,src=gps` mark when its clock was set, so rows logged before that, while the GPS was still getting a fix, get their times back. Rows with a position keep it; rows without one are placed on the route as in format 1.
+
+Rows that still have no time can't be placed at all; `ingest` says how many there were.
 
 Classic devices show up as `type=bt`, with the name as `ssid` and the device class decoded from the Class of Device, e.g. `Audio/video: car audio` or `Phone: smartphone`. So `class~car`, `class~headset` and `type=bt class~audio` work as filters.
 

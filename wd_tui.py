@@ -709,11 +709,17 @@ class WdApp(App):
     @work(thread=True, exclusive=True, group="map")
     def make_map(self, where: str, args: argparse.Namespace) -> None:
         out = Path("wd-map.html").resolve()
+        out.unlink(missing_ok=True)        # so a filter with nothing to map can't show the last map
         con = self.con.cursor()
         try:
             _, msg = self.quiet(self.wd.write_map, con, where, str(out), args)
         finally:
             con.close()
+        if not out.exists():
+            text = msg.strip() or "Nothing to map."
+            self.call_from_thread(self.set_status, text)
+            self.call_from_thread(self.notify, text, severity="warning")
+            return
         url = self.ensure_server(out.parent) + out.name
         self.call_from_thread(self.set_status, f"{msg.strip()}  -  {url}")
         webbrowser.open(url)

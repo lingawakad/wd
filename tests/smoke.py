@@ -5,6 +5,7 @@ Run from the repo root:  python tests/smoke.py
 Needs no network and none of your own data; everything happens in a temporary folder.
 """
 import json
+import re
 import random
 import subprocess
 import sys
@@ -124,6 +125,20 @@ def checks(tmp: Path) -> None:
     run("map", "follower", "--coverage", "-o", "f.html", cwd=d, expect="1 devices")
 
 
+def btclassic_v2_csv(path: Path, start: datetime) -> None:
+    """Format 2: own GPS on some rows, two rows from before the clock was set."""
+    clock = int(start.timestamp())
+    rows = ["#wd-btclassic-2,node=CYD-SMOKE2,fw=2.0", "ts_utc,mac,name,cod,rssi,scan,timed,ms,lat,lon,acc_m",
+            ',AA:BB:CC:00:10:01,"Early, no fix",0x240404,-70,1,0,15000,,,',
+            ',AA:BB:CC:00:10:02,"Room #2 ""spk""",0x240414,-61,2,0,40000,,,',
+            f"#clock,ms=60000,epoch={clock},src=gps"]
+    for i in range(3):
+        t = start + timedelta(seconds=10 * (i + 1))
+        rows.append(f"{t:%Y-%m-%dT%H:%M:%SZ},00:1E:AE:00:10:0{i},\"CAR {i}\",0x240420,-6{i},{i + 3},1,"
+                    f"{60000 + 10000 * (i + 1)},{51.5 + i * 0.001:.6f},-0.120000,6")
+    path.write_text("\n".join(rows) + "\n")
+
+
 def main() -> None:
     start = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
     with tempfile.TemporaryDirectory() as tmp:
@@ -132,6 +147,7 @@ def main() -> None:
         logs.mkdir()
         wigle_csv(logs / "drive1.csv", start)
         btclassic_csv(logs / "btc_0001.csv", start)
+        btclassic_v2_csv(logs / "btc_0002.csv", start)
         (logs / "notes.txt").write_text("not a log")
 
         run("ingest", str(logs), cwd=d, expect="networks built")
@@ -151,6 +167,15 @@ def main() -> None:
         run("report", "@open", cwd=d)
         run("sql", "SELECT type, count(*) FROM networks GROUP BY ALL", cwd=d)
         run("fields", cwd=d)
+        # format 2: GPS rows keep their own positions through a build, early rows get times back
+        run("build", cwd=d)
+        out = run("sql", "SELECT count(*) FILTER (WHERE acc_m = 6 AND lat IS NOT NULL) AS gps, "
+                  "count(*) FILTER (WHERE seen_at IS NOT NULL) AS timed, count(*) AS n "
+                  "FROM sightings WHERE node = 'CYD-SMOKE2'", cwd=d)
+        if not re.search(r"\b3\s+5\s+5\b", out):
+            sys.exit("FAILED: format-2 Bluetooth Classic rows lost their GPS or times")
+        run("sql", "SELECT strftime(seen_at, '%H:%M:%S') AS t FROM sightings "
+            "WHERE mac = 'AA:BB:CC:00:10:01'", cwd=d, expect="11:59:15")
         run("forget", "btc_0001", "-y", cwd=d, expect="Forgot 1")
         checks(d)
 
