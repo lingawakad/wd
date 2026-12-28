@@ -2094,11 +2094,7 @@ def add_routes(con, m, sessions, zones, step_m: float = 15.0):
         ORDER BY session, node, segment, seq""").fetchall()
 
     def allowed(la, lo):
-        for kind, zl, zo, r in zones:
-            inside = metres(la, lo, zl, zo) <= r
-            if (kind == "out" and inside) or (kind == "in" and not inside):
-                return False
-        return True
+        return zone_ok(zones, la, lo)
 
     lines, cur, key = [], [], None
     for sess, node, seg, la, lo in pts:
@@ -2121,6 +2117,93 @@ def add_routes(con, m, sessions, zones, step_m: float = 15.0):
         folium.PolyLine(line, color="#444444", weight=3, opacity=0.6,
                         tooltip=html.escape(f"{sess}: {labels.get(sess) or ''}")).add_to(fg)
     fg.add_to(m)
+
+
+def zone_ok(zones, la: float, lo: float) -> bool:
+    """False if a point falls inside a `not near=` zone or outside a `near=` zone."""
+    for kind, zl, zo, r in zones or []:
+        inside = metres(la, lo, zl, zo) <= r
+        if (kind == "out" and inside) or (kind == "in" and not inside):
+            return False
+    return True
+
+
+def convex_hull(pts: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Monotone-chain convex hull of (x, y) points, counter-clockwise."""
+    pts = sorted(set(pts))
+    if len(pts) <= 2:
+        return pts
+
+    def cross(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+    lower, upper = [], []
+    for pt in pts:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], pt) <= 0:
+            lower.pop()
+        lower.append(pt)
+    for pt in reversed(pts):
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], pt) <= 0:
+            upper.pop()
+        upper.append(pt)
+    return lower[:-1] + upper[:-1]
+
+
+def coverage_area(fixes: list[tuple[float, float]], centre: tuple[float, float], pad_m: float = 20.0):
+    """The area a network was heard over: the convex hull of its GPS fixes, padded by pad_m so
+    a single fix or a straight road still makes a shape. Fixes far beyond the rest (GPS jumps)
+    are dropped. Returns (polygon as [(lat, lon)], reach in metres from centre, fixes used)."""
+    import math
+    clat, clon = centre
+    kx = 111320.0 * math.cos(math.radians(clat))
+    ky = 110540.0
+    xy = [((lo - clon) * kx, (la - clat) * ky) for la, lo in fixes]
+    if not xy:
+        return None, 0.0, 0
+    dist = sorted(math.hypot(x, y) for x, y in xy)
+    if len(dist) >= 10:   # drop outliers: beyond 1.5 x the 90th percentile distance
+        cutoff = max(dist[int(0.9 * (len(dist) - 1))] * 1.5, 50.0)
+        xy = [(x, y) for x, y in xy if math.hypot(x, y) <= cutoff]
+    hull = convex_hull(xy)
+    ring = [(x + pad_m * math.cos(a), y + pad_m * math.sin(a))
+            for x, y in hull for a in (i * math.pi / 6 for i in range(12))]
+    poly = convex_hull(ring)
+    reach = max(math.hypot(x, y) for x, y in xy)
+    return [(clat + y / ky, clon + x / kx) for x, y in poly], reach, len(xy)
+
+
+def area_clear_of_zones(poly, zones) -> bool:
+    """False if a coverage area overlaps a `not near=` zone (it could span across home even
+    though the fixes there were dropped)."""
+    for kind, zl, zo, r in zones or []:
+        if kind != "out":
+            continue
+        if any(metres(la, lo, zl, zo) <= r for la, lo in poly):
+            return False
+        inside = False   # ray casting: is the zone's centre inside the polygon?
+        for (y1, x1), (y2, x2) in zip(poly, poly[1:] + poly[:1]):
+            if (y1 > zl) != (y2 > zl) and zo < (x2 - x1) * (zl - y1) / (y2 - y1) + x1:
+                inside = not inside
+        if inside:
+            return False
+    return True
+
+
+def load_fixes(con, where: str, limit: int, zones) -> dict:
+    """GPS fixes of the networks a map shows: {(type, mac): [(lat, lon), ...]}, using the
+    same accuracy limit as `build`, without fixes inside `not near=` zones."""
+    max_acc = build_settings(con)["max_accuracy"]
+    rows = con.execute(f"""
+        SELECT DISTINCT s.type, s.mac, round(s.lat, 5), round(s.lon, 5)
+        FROM sightings s
+        JOIN (SELECT type, mac FROM networks WHERE est_lat IS NOT NULL AND {where}
+              ORDER BY last_seen DESC NULLS LAST LIMIT {int(limit)}) n USING (type, mac)
+        WHERE s.lat IS NOT NULL AND s.lon IS NOT NULL AND NOT (s.lat = 0 AND s.lon = 0)
+          AND (s.acc_m IS NULL OR s.acc_m <= {float(max_acc)})""").fetchall()
+    out: dict = {}
+    for typ, mac, la, lo in rows:
+        if zone_ok(zones, la, lo):
+            out.setdefault((typ, mac), []).append((la, lo))
+    return out
 
 
 def mac_family(mac: str) -> str | None:
@@ -2205,12 +2288,31 @@ def group_by_ssid(rows: list[dict], meters: float):
     return singles, groups
 
 
-def add_ssid_bubble(g: list[dict], color: str, layer) -> None:
-    """One circle around every network in a same-SSID group, with a combined popup."""
+def add_coverage_shape(poly, color: str, layer, popup_html: str, tooltip: str) -> None:
+    """The area a network was heard over: light fill, dashed outline, drawn behind its dot."""
+    import folium
+    folium.Polygon(poly, color=color, weight=1.5, dash_array="5 4", fill=True,
+                   fill_color=color, fill_opacity=0.08,
+                   popup=folium.Popup(popup_html, max_width=340),
+                   tooltip=html.escape(tooltip)).add_to(layer)
+
+
+def add_ssid_bubble(g: list[dict], color: str, layer, fixes: dict | None = None,
+                    zones=None) -> None:
+    """One shape around every network in a group, with a combined popup. With `fixes`
+    (--coverage) the shape is the area the group was heard over; otherwise a circle
+    around the members' estimated positions."""
     import folium
     lat = sum(r["est_lat"] for r in g) / len(g)
     lon = sum(r["est_lon"] for r in g) / len(g)
     radius = max(metres(lat, lon, r["est_lat"], r["est_lon"]) for r in g) + 30
+    poly, reach, n_fix = None, 0.0, 0
+    if fixes is not None:
+        pts = [pt for r in g for pt in fixes.get((r["type"], r["mac"]), [])]
+        if pts:
+            poly, reach, n_fix = coverage_area(pts, (lat, lon))
+            if not area_clear_of_zones(poly, zones):
+                poly = None
 
     def tally(values, top=4):
         c = collections.Counter(v for v in values if v not in (None, ""))
@@ -2229,6 +2331,9 @@ def add_ssid_bubble(g: list[dict], color: str, layer) -> None:
         ("SSID", tally((r["ssid"] or "(hidden)" for r in g), top=6)),
         ("Networks", f"{len(g)} BSSIDs from about {n_aps} access point{'s' if n_aps != 1 else ''}, "
                      f"within {radius:,.0f} m"),
+        ("Heard over", f"up to {reach:,.0f} m from the middle ({n_fix:,} GPS fix{'es' if n_fix != 1 else ''}; "
+         f"shaded area)"
+         if poly else None),
         ("Security", tally(r["security"] for r in g)),
         ("Maker", tally(r["vendor"] for r in g)),
         ("Bands", tally(r["band"] for r in g)),
@@ -2241,10 +2346,12 @@ def add_ssid_bubble(g: list[dict], color: str, layer) -> None:
         ("MACs", ", ".join(macs[:12]) + (f" +{len(macs) - 12} more" if len(macs) > 12 else "")),
     ]
     body = "<br>".join(f"<b>{k}:</b> {html.escape(str(v))}" for k, v in fields if v not in (None, ""))
-    folium.Circle([lat, lon], radius=radius, weight=2, color=color, fill=True,
-                  fill_color=color, fill_opacity=0.2,
-                  popup=folium.Popup(body, max_width=340),
-                  tooltip=html.escape(f"{label} ({len(g)} BSSIDs)")).add_to(layer)
+    shape = dict(weight=2, color=color, fill=True, fill_color=color, fill_opacity=0.2,
+                 popup=folium.Popup(body, max_width=340),
+                 tooltip=html.escape(f"{label} ({len(g)} BSSIDs)"))
+    if poly:
+        add_coverage_shape(poly, color, layer, body, f"{label}: heard over this area")
+    folium.Circle([lat, lon], radius=radius, **shape).add_to(layer)
     folium.CircleMarker([lat, lon], radius=3, weight=0, fill=True, fill_color=color,
                         fill_opacity=0.9).add_to(layer)
 
@@ -2288,6 +2395,14 @@ def write_map(con, where: str, output: str, args):
     group_m = getattr(args, "group_ssid", None)
     singles, ssid_groups = group_by_ssid(rows, group_m) if group_m else (rows, [])
 
+    fixes = None
+    zones = getattr(args, "zones", None) or []
+    if getattr(args, "coverage", False):
+        fixes = load_fixes(con, where, limit, zones)
+        if len(rows) > 3000:
+            print(f"Coverage for {len(rows):,} networks will be a blur: filter to a few "
+                  f"(e.g. ssid~NAME or mac=...) to see each one's reach.")
+
     def category(r):
         return (r["security"] if r["type"] == "WIFI" else r["type"]) or "other"
 
@@ -2307,7 +2422,7 @@ def write_map(con, where: str, output: str, args):
         cluster = MarkerCluster(disableClusteringAtZoom=18).add_to(fg)
         color = COLORS.get(cat, "#555555")
         for g in bubbles.get(cat, []):
-            add_ssid_bubble(g, color, fg)
+            add_ssid_bubble(g, color, fg, fixes, zones)
         for r in groups.get(cat, []):
             maker = r["vendor"] if r["type"] == "WIFI" else (
                 r["bt_company"] or (f"ID {r['mfgr_id']}" if r["mfgr_id"] is not None else None))
@@ -2323,8 +2438,20 @@ def write_map(con, where: str, output: str, args):
                 ("First seen", fmt(r["first_seen"])), ("Last seen", fmt(r["last_seen"])),
                 ("Wardrives", ", ".join(r["sessions"]) if r["sessions"] else None),
             ]
+            poly = None
+            if fixes is not None and fixes.get((r["type"], r["mac"])):
+                poly, reach, n_fix = coverage_area(fixes[(r["type"], r["mac"])],
+                                                   (r["est_lat"], r["est_lon"]))
+                if not area_clear_of_zones(poly, zones):
+                    poly = None
+            if poly:
+                fields.append(("Heard over", f"up to {reach:,.0f} m from the dot ({n_fix:,} GPS "
+                                             f"fix{'es' if n_fix != 1 else ''}; shaded area)"))
             body = "<br>".join(f"<b>{k}:</b> {html.escape(str(v))}"
                                for k, v in fields if v not in (None, ""))
+            if poly:
+                add_coverage_shape(poly, color, fg, body,
+                                   f"{r['ssid'] or r['mac']}: heard over this area")
             folium.CircleMarker(
                 [r["est_lat"], r["est_lon"]], radius=5, weight=1, color=color,
                 fill=True, fill_color=color, fill_opacity=0.8,
@@ -2550,6 +2677,9 @@ def main():
         p.add_argument("--group-ssid", type=float, nargs="?", const=300.0, default=None, metavar="METERS",
                        help="draw one bubble per access point (its neighbouring MACs, hidden networks "
                             "included) and per SSID within METERS (default 300), instead of a dot each")
+        p.add_argument("--coverage", action="store_true",
+                       help="also shade the area each network was heard over (from its GPS fixes), "
+                            "behind its dot; best with filters that pick a few networks")
         p.add_argument("--no-routes", action="store_true", help="don't draw OUI SPY drive routes")
         p.add_argument("--no-ray", action="store_true", help="don't show Rayhunter alerts")
         p.add_argument("--ray-level", default="low", choices=["info", "low", "medium", "high"],
@@ -2614,7 +2744,13 @@ def main():
 
     # Filter words may sit before or after options (report tag~flock --map x.html not random),
     # so words argparse leaves over are added back to the command's filter words.
-    args, extra = ap.parse_known_args()
+    # --group-ssid takes an optional distance; don't let it swallow a following filter word
+    argv = sys.argv[1:]
+    for i, a in enumerate(argv):
+        if a == "--group-ssid" and not (i + 1 < len(argv)
+                                        and re.fullmatch(r"\d+(\.\d+)?", argv[i + 1])):
+            argv[i] = "--group-ssid=300"
+    args, extra = ap.parse_known_args(argv)
     if extra:
         if hasattr(args, "terms") and not any(x.startswith("-") and not re.fullmatch(r"-\d.*", x)
                                               for x in extra):

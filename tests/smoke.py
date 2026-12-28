@@ -77,6 +77,9 @@ def main() -> None:
         run("report", "type=bt", "class~car", cwd=d)
         run("map", "type=wifi", "--group-ssid", "-o", "m.html", cwd=d, expect="bubbles")
         run("map", "not", "near=51.50,-0.12,50", "--heatmap", "-o", "m2.html", cwd=d)
+        run("map", "ssid~cafe", "--coverage", "-o", "m3.html", cwd=d)
+        run("map", "type=wifi", "--coverage", "--group-ssid", "not", "near=51.50,-0.12,50",
+            "-o", "m4.html", cwd=d)
         run("export", "-o", "e.csv", cwd=d)
         run("export", "-o", "e.geojson", cwd=d)
         run("export", "-o", "e.parquet", cwd=d)
@@ -96,6 +99,9 @@ def main() -> None:
         html = (d / "m.html").read_text()
         if "L.circle(" not in html:
             sys.exit("FAILED: --group-ssid drew no bubbles")
+        cov = (d / "m3.html").read_text()
+        if "L.polygon(" not in cov or "Heard over" not in cov:
+            sys.exit("FAILED: --coverage drew no coverage areas")
 
     # The TUI module at least imports and finds its entry point (needs textual)
     sys.path.insert(0, str(ROOT))

@@ -586,16 +586,26 @@ class WdApp(App):
             if word in ("q", "q!", "quit", "qa", "wq", "x"):
                 self.exit()
             elif word in ("map", "m"):
-                # :map group [METERS] draws same-SSID networks as one bubble
+                # :map [group [METERS]] [coverage]
+                #   group: one bubble per access point / same SSID nearby
+                #   coverage: also shade the area each network was heard over
                 parts = rest.split()
-                group = None
-                if parts and parts[0] in ("group", "g"):
-                    try:
-                        group = float(parts[1]) if len(parts) > 1 else 300.0
-                    except ValueError:
-                        self.notify("Usage: :map group [METERS]", severity="warning")
+                group, coverage = None, False
+                i = 0
+                while i < len(parts):
+                    w = parts[i].lower()
+                    if w in ("group", "g"):
+                        group = 300.0
+                        if i + 1 < len(parts) and parts[i + 1].replace(".", "", 1).isdigit():
+                            group = float(parts[i + 1])
+                            i += 1
+                    elif w in ("coverage", "cov", "c"):
+                        coverage = True
+                    else:
+                        self.notify("Usage: :map [group [METERS]] [coverage]", severity="warning")
                         return
-                self.action_map(group)
+                    i += 1
+                self.action_map(group, coverage)
             elif word in ("e", "export", "w", "write") and rest:
                 self.do_export(rest)
             elif word in ("e", "export", "w", "write"):
@@ -672,14 +682,14 @@ class WdApp(App):
         self.con.execute("INSERT OR REPLACE INTO saved VALUES ('filter', ?, ?)", [name, value])
         self.notify(f"Saved as @{name}: {value}", markup=False)
 
-    def map_args(self, group_ssid: float | None = None) -> argparse.Namespace:
+    def map_args(self, group_ssid: float | None = None, coverage: bool = False) -> argparse.Namespace:
         return argparse.Namespace(limit=30000, heatmap=False, tiles="osm", attr=None, serve=False,
                                   port=8765, zones=self.zones, no_routes=False, no_ray=False,
-                                  ray_level="low", group_ssid=group_ssid)
+                                  ray_level="low", group_ssid=group_ssid, coverage=coverage)
 
-    def action_map(self, group_ssid: float | None = None) -> None:
+    def action_map(self, group_ssid: float | None = None, coverage: bool = False) -> None:
         self.set_status("Drawing the map...")
-        self.make_map(self.where, self.map_args(group_ssid))
+        self.make_map(self.where, self.map_args(group_ssid, coverage))
 
     @work(thread=True, exclusive=True, group="map")
     def make_map(self, where: str, args: argparse.Namespace) -> None:

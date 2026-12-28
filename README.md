@@ -62,7 +62,7 @@ Keys are vim-style:
 | `J` `K` | Scroll the device detail pane |
 | `gt` `gT`, `H` `L`, or `1` to `4` | Next tab / previous tab / a specific tab |
 | `/` | Edit the filter. The cursor goes to the end, so you can add words. Enter applies; Esc drops the edit and goes back, like vim's command line. |
-| `:` | Command line: `:q`, `:map` (`:map group [M]` merges same-SSID networks into bubbles), `:w FILE` (export), `:save NAME`, `:filter WORDS`, `:build`, `:help`, `:theme NAME` |
+| `:` | Command line: `:q`, `:map` (`:map group [M]` merges related networks into bubbles, `:map coverage` shades where each was heard), `:w FILE` (export), `:save NAME`, `:filter WORDS`, `:build`, `:help`, `:theme NAME` |
 | `m` / `e` / `s` | Map / export / save the current filter |
 | `@` | Pick a saved filter or place (`j` `k` to move, Enter to add) |
 | `b` | Rebuild, after an `ingest` in another terminal |
@@ -165,6 +165,15 @@ python wd.py sql "SELECT mac, ssid, vendor FROM networks WHERE vendor ILIKE '%es
 - **Networks with the same SSID within 300 m.** For example an office or campus network, or a mesh system along a street.
 
 The popup shows the SSIDs (hidden ones as `(hidden)`), how many BSSIDs and roughly how many access points the bubble covers, and sums up their security, makers, bands and sightings. `--group-ssid 100` makes groups tighter, `--group-ssid 1000` looser. A chain SSID such as `xfinitywifi` still gets one bubble per place, not one across town: each group stays within about twice the distance. It works on `map`, `report --map` and `sql --map`, and in the TUI as `:map group` or `:map group 500`. The same MAC is always a single dot anyway: `build` merges all of its sightings, from every drive, into one position.
+
+`--coverage` also shades the area each network was heard over, behind its dot. The dot stays at the estimated position (signal-weighted from the strongest sightings). The shaded, dashed area is the outline of every GPS fix that heard the network, padded by 20 m, with GPS jumps far beyond the rest dropped. The popup gives its reach ("heard up to 180 m from the dot") and the number of fixes. Together with `--group-ssid`, a bubble's area covers all its access points, so a mesh or campus network shows its whole footprint.
+
+```
+python wd.py map ssid~"Cafe Guest" --coverage --serve       # one network's reach
+python wd.py map type=wifi near=home,500 --coverage --group-ssid --serve
+```
+
+What you see is where you happened to drive, not the access point's true range: a network heard along one road shows up as a stretched shape along that road. Coverage for thousands of networks at once is a blur, so pick a few with filters. In the TUI, `:map coverage`, or `:map group coverage`. With `not near=`, fixes inside the zone are left out, and any area that would overlap the zone isn't drawn at all, so a shape can't stretch across your home.
 
 `--db other.duckdb` (placed before the subcommand) uses a different database. `map` and `export` accept `--type WIFI|BLE,BT`, `--security "Open,WEP"`, `--since 2026-11-01`, `--ssid '%guest%'` and `--session L34` (OUI SPY wardrive IDs, comma-separated).
 
