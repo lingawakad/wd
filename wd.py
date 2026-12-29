@@ -422,7 +422,9 @@ def filter_sql(args, con=None) -> str:
     if getattr(args, "ssid", None):
         where.append(f"ssid ILIKE {sql_str(args.ssid)}")
     if getattr(args, "where", None):
-        where.append(f"({args.where})")
+        # @name stands for a saved or built-in query, e.g. --where "mac NOT IN (SELECT mac FROM @car-devices-list)"
+        cond = resolve_query(con, args.where) if con is not None and "@" in args.where else args.where
+        where.append(f"({cond})")
     if getattr(args, "tag", None):
         where.append(f"array_to_string(tags, '|') ILIKE {sql_str('%' + args.tag + '%')}")
     if getattr(args, "session", None):
@@ -2033,9 +2035,10 @@ def terms_sql(con, terms, depth: int = 0, zones: list | None = None) -> str:
             t, negate = t[1:], not negate
         if t.startswith("@"):
             saved = saved_get(con, "filter", t[1:])
-            if saved is None:
-                raise ValueError(f"no saved filter {t!r} (see: wd.py save list)")
-            cond = terms_sql(con, shlex.split(saved), depth + 1, zones)
+            if saved is not None:
+                cond = terms_sql(con, shlex.split(saved), depth + 1, zones)
+            else:
+                cond = query_term_sql(con, t[1:])
         else:
             cond = term_sql(con, t)
             m = TERM_RE.match(t)
@@ -2052,6 +2055,43 @@ def terms_sql(con, terms, depth: int = 0, zones: list | None = None) -> str:
     if negate:
         raise ValueError("'not' at the end, with nothing to negate")
     return " AND ".join(out) if out else "TRUE"
+
+
+def query_term_sql(con, name: str) -> str:
+    """@name as a filter word, when it isn't a saved filter: the devices a saved or built-in
+    query lists (it needs a mac column). So `map @car-devices-list sec=open` works."""
+    sql = query_by_name(con, name)
+    if sql is None:
+        raise ValueError(f"no saved filter or query @{name} (see: wd.py save list, wd.py sql)")
+    q = resolve_query(con, "@" + name).strip().rstrip(";")
+    if re.sub(r"^(\s*--[^\n]*\n)*", "", q).lstrip().upper().startswith("COPY"):
+        raise ValueError(f"@{name} writes a file, so it can't be a filter word")
+    cols = {r[0].lower() for r in con.execute(f"DESCRIBE {q}\n").fetchall()}
+    if "mac" not in cols:
+        hint = f"; @{name}-list has one row per device" if query_by_name(con, name + "-list") else ""
+        raise ValueError(f"@{name} counts devices rather than listing them (no mac column){hint}")
+    match = "q.mac = networks.mac" + (" AND q.type = networks.type" if "type" in cols else "")
+    return f"EXISTS (SELECT 1 FROM ({q}\n) q WHERE {match})"
+
+
+def categories_from_terms(con, terms) -> dict | None:
+    """The map layers for filter words that include a query with a kind or category column
+    (the first such @query wins); None otherwise."""
+    for t in terms or []:
+        t = t.lstrip("!")
+        if not t.startswith("@") or saved_get(con, "filter", t[1:]) is not None:
+            continue
+        if query_by_name(con, t[1:]) is None:
+            continue
+        q = resolve_query(con, t).strip().rstrip(";")
+        try:
+            cols = {r[0].lower() for r in con.execute(f"DESCRIBE {q}\n").fetchall()}
+        except duckdb.Error:
+            continue
+        cats = query_categories(con, q, cols) if "mac" in cols else None
+        if cats:
+            return cats
+    return None
 
 
 def cmd_fields(args):
@@ -2095,7 +2135,7 @@ def cmd_save(args):
         if args.what == "query":
             value = " ".join(args.value).strip().rstrip(";")
             try:
-                con.execute(f"EXPLAIN {value}")
+                con.execute(f"EXPLAIN {resolve_query(con, value)}")
             except duckdb.Error as e:
                 sys.exit(f"Not saved: {e}")
         elif args.what in ("filter", "watch", "mine"):
@@ -2110,7 +2150,8 @@ def cmd_save(args):
             float(parts[0]), float(parts[1])
             value = f"{parts[0]},{parts[1]}"
         con.execute("INSERT OR REPLACE INTO saved VALUES (?, ?, ?)", [args.what, args.name, value])
-        print(f"Saved {args.what} '{args.name}': {value}")
+        shown = query_title(value) if args.what == "query" else value
+        print(f"Saved {args.what} '{args.name}': {shown}")
     elif args.what == "rm":
         if not args.name:
             sys.exit("usage: wd.py save rm NAME")
@@ -2118,7 +2159,11 @@ def cmd_save(args):
                         [args.name]).fetchone()[0]
         con.execute("DELETE FROM saved WHERE name = ? AND kind <> 'setting'", [args.name])
         print(f"Removed '{args.name}'." if n else f"Nothing saved as '{args.name}'.")
-    print_table(con, "saved", "SELECT kind, name, value FROM saved WHERE kind <> 'setting' ORDER BY kind, name")
+    else:  # list (saving or removing one thing just says so: a script saving ten stays readable)
+        rows = con.execute("SELECT kind, name, value FROM saved WHERE kind <> 'setting' "
+                           "ORDER BY kind, name").fetchall()
+        print_rows("saved", ["kind", "name", "value"],
+                   [(k, n, query_title(v) if k == "query" else v) for k, n, v in rows])
 
 
 # --------------------------------------------------------------------------- check
@@ -2489,6 +2534,25 @@ COLORS = {
     "WPA3-Personal": "#2ca02c", "OWE (Enhanced Open)": "#bcbd22",
     "Enterprise": "#9467bd", "BLE": "#8c564b", "BT": "#7f7f7f",
 }
+# for a query's own categories (sql --map with a kind or category column), in order of size
+QUERY_COLORS = ["#1f77b4", "#d62728", "#2ca02c", "#ff7f0e", "#9467bd", "#17becf", "#e377c2",
+                "#8c564b", "#bcbd22", "#393b79", "#ad494a", "#637939", "#7f7f7f"]
+
+
+def query_categories(con, q: str, cols: set) -> dict | None:
+    """{(type, mac) or mac: label} from a query's kind or category column, so its map lists
+    those categories (one layer each) instead of security types."""
+    col = next((c for c in ("category", "kind") if c in cols), None)
+    if not col:
+        return None
+    typed = "type" in cols
+    rows = con.execute(f"SELECT {'type, ' if typed else ''}mac, CAST({col} AS VARCHAR) "
+                       f"FROM ({q}\n) q WHERE mac IS NOT NULL").fetchall()
+    out: dict = {}
+    for r in rows:
+        key = (r[0], r[1]) if typed else r[0]
+        out.setdefault(key, r[-1] or "other")
+    return out
 
 
 def cmd_map(args):
@@ -2875,10 +2939,39 @@ def popup_html(fields) -> str:
     return "<br>".join(f"<b>{k}:</b> {html.escape(str(v))}" for k, v in fields if v not in (None, ""))
 
 
+def coord_links(lat: float, lon: float) -> str:
+    """Coordinates plus links to OpenStreetMap's "query features" at the spot (which lists
+    mapped objects there, DeFlock's ALPR entries included) and to DeFlock's map."""
+    a, b = f"{float(lat):.6f}", f"{float(lon):.6f}"
+    return (f'{a}, {b} · <a href="https://www.openstreetmap.org/query?lat={a}&amp;lon={b}#map=19/{a}/{b}" '
+            f'target="_blank" rel="noopener">OSM</a> · <a href="https://maps.deflock.org/?lat={a}&amp;lng={b}&amp;zoom=18" '
+            f'target="_blank" rel="noopener">DeFlock</a>')
+
+
+def strongest_html(lat, lon, rssi, n_spots: int) -> str:
+    sig = f" ({int(rssi)} dBm)" if rssi is not None else ""
+    return (f"<br><b>Strongest signal{sig}:</b> {coord_links(lat, lon)}"
+            f"<br><i>{n_spots:,} spot{'s' if n_spots != 1 else ''} heard: select the dot to show them</i>")
+
+
 # Draws the devices from MapData (runs before MAP_UI_JS, on the same load event).
 MAP_DRAW_JS = r"""
 window.addEventListener("load", function () {
   var D = __DATA__, P = D.popups;
+  // "Estimated position: lat, lon · OSM · DeFlock", built here rather than stored in every popup
+  function coordLinks(la, lo) {
+    var a = la.toFixed(6), b = lo.toFixed(6);
+    return a + ", " + b + ' · <a href="https://www.openstreetmap.org/query?lat=' + a + "&amp;lon=" + b +
+      "#map=19/" + a + "/" + b + '" target="_blank" rel="noopener">OSM</a> · ' +
+      '<a href="https://maps.deflock.org/?lat=' + a + "&amp;lng=" + b + '&amp;zoom=18" target="_blank" rel="noopener">DeFlock</a>';
+  }
+  function coordLine(dot) {
+    var ll = dot.getLatLng();
+    return "<br><b>" + (dot.options.wdBub ? "Group centre" : "Estimated position") + ":</b> " +
+      coordLinks(ll.lat, ll.lng);
+  }
+  window.wdCoordLinks = coordLinks;
+  window.wdCoordLine = coordLine;
   function esc(t) {
     return String(t).replace(/[&<>"']/g, function (c) {
       return {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c];
@@ -2911,7 +3004,9 @@ window.addEventListener("load", function () {
       var o = bub ? {radius: 4, weight: 0, fill: true, fillColor: c, fillOpacity: 0.9}
                   : {radius: 5, weight: 1, color: c, fill: true, fillColor: c, fillOpacity: 0.8};
       o.wdId = d[2]; o.wdRole = "dot"; o.wdLabel = d[3]; o.wdKind = lay.k; o.wdRssi = d[4]; o.wdN = d[5];
-      var m = L.circleMarker([d[0], d[1]], o).bindPopup(P[d[6]], {maxWidth: 340});
+      o.wdBub = bub;
+      var ix = d[6], m = L.circleMarker([d[0], d[1]], o);
+      m.bindPopup(function () { return P[ix] + coordLine(m); }, {maxWidth: 340});
       if (bub) fg.addLayer(m);
       else { m.bindTooltip(esc(d[3])); clustered.push(m); }
     });
@@ -3026,10 +3121,13 @@ window.addEventListener("load", function () {   // after folium has built the ma
     if (!h) return 0;
     for (var i = 0; i < h.length; i += 4) {
       var when = h[i + 3] ? new Date(h[i + 3] * 1000).toISOString().slice(0, 16).replace("T", " ") + " UTC" : "";
+      var sig = h[i + 2] == null ? "" : h[i + 2] + " dBm";
       L.circleMarker([h[i], h[i + 1]], {renderer: hitRenderer, pane: "wdHits",
-                     radius: 3.5, weight: 1, color: "#222", opacity: 0.7,
+                     radius: 3.5, weight: 1, color: "#222", opacity: 0.7, bubblingMouseEvents: false,
                      fill: true, fillColor: hitColor(h[i + 2]), fillOpacity: 0.95, interactive: true})
-        .bindTooltip((h[i + 2] == null ? "" : h[i + 2] + " dBm") + (when ? " · " + when : ""))
+        .bindTooltip(sig + (when ? " · " + when : "") + " · " + h[i].toFixed(6) + ", " + h[i + 1].toFixed(6))
+        .bindPopup("<b>Heard here" + (sig ? " at " + sig : "") + "</b>" + (when ? "<br>" + when : "") +
+                   "<br>" + window.wdCoordLinks(h[i], h[i + 1]), {maxWidth: 340})
         .addTo(hitLayer);
     }
     return h.length / 4;
@@ -3079,7 +3177,12 @@ window.addEventListener("load", function () {   // after folium has built the ma
   function showPopupFor(it, ll) {
     select(it.id);
     var shape = (it.shapes || [])[0], ix = shape ? shape.options.wdPopup : null;
-    var html = ix != null ? window.wdPopups[ix] : it.dot && it.dot.getPopup() && it.dot.getPopup().getContent();
+    var html = null;
+    if (ix != null) html = window.wdPopups[ix] + (it.dot ? window.wdCoordLine(it.dot) : "");
+    else if (it.dot && it.dot.getPopup()) {
+      html = it.dot.getPopup().getContent();
+      if (typeof html === "function") html = html(it.dot);
+    }
     if (html) L.popup({maxWidth: 340}).setLatLng(ll).setContent(html).openOn(map);
   }
   function pick(ll, clickedId) {
@@ -3146,7 +3249,7 @@ window.addEventListener("load", function () {   // after folium has built the ma
         bar.title = "strong (green) to weak (red)";
         hk.appendChild(document.createTextNode(" strong → weak"));
       } else {
-        hk.textContent = "Individual hits are drawn on coverage maps (--coverage, or M in the TUI).";
+        hk.textContent = "Individual hits are drawn with --coords or --coverage (or M in the TUI).";
       }
     }
     if (map.getZoom() < LIST_ZOOM) {
@@ -3226,13 +3329,24 @@ def write_map(con, where: str, output: str, args):
 
     fixes = None
     zones = getattr(args, "zones", None) or []
-    if getattr(args, "coverage", False):
+    coverage = getattr(args, "coverage", False)
+    coords = getattr(args, "coords", False)
+    if coverage or coords:
         fixes = load_fixes(con, where, limit, zones)
+    if coverage:
         if len(rows) > 3000:
             print(f"Coverage for {len(rows):,} networks will be a blur: filter to a few "
                   f"(e.g. ssid~NAME or mac=...) to see each one's reach.")
 
+    cats = getattr(args, "categories", None)    # a query's own kind / category column
+    if cats is None:
+        cats = categories_from_terms(con, getattr(args, "terms", None))
+    if cats:
+        print(f"Layers: one per category from the query ({len(set(cats.values())):,}).")
+
     def category(r):
+        if cats:
+            return cats.get((r["type"], r["mac"])) or cats.get(r["mac"]) or "other"
         return (r["security"] if r["type"] == "WIFI" else r["type"]) or "other"
 
     groups: dict[str, list] = {}
@@ -3248,20 +3362,22 @@ def write_map(con, where: str, output: str, args):
 
     data = MapData()
     n_ids = 0
-    for cat in sorted(set(groups) | set(bubbles), key=lambda c: -n_in(c)):
+    for i, cat in enumerate(sorted(set(groups) | set(bubbles), key=lambda c: -n_in(c))):
         fg = folium.FeatureGroup(name=f"{cat} ({n_in(cat):,})")
         cluster = MarkerCluster(disableClusteringAtZoom=18).add_to(fg)
         fg.add_to(m)
-        lay = data.layer(fg.get_name(), cluster.get_name(), COLORS.get(cat, "#555555"), cat)
+        color = QUERY_COLORS[i % len(QUERY_COLORS)] if cats else COLORS.get(cat, "#555555")
+        lay = data.layer(fg.get_name(), cluster.get_name(), color, cat)
         for g in bubbles.get(cat, []):
             n_ids += 1
-            add_ssid_bubble(data, lay, g, fixes, zones, wd_id=f"g{n_ids}")
+            add_ssid_bubble(data, lay, g, fixes if coverage else None, zones, wd_id=f"g{n_ids}")
         for r in groups.get(cat, []):
             n_ids += 1
             wd_id = f"n{n_ids}"
             maker = r["vendor"] if r["type"] == "WIFI" else (
                 r["bt_company"] or (f"ID {r['mfgr_id']}" if r["mfgr_id"] is not None else None))
             fields = [
+                ("Category", category(r) if cats else None),
                 ("Signatures", ", ".join(r["tags"]) if r["tags"] else None),
                 ("SSID / name", r["ssid"] or "(hidden)"), ("MAC", r["mac"]),
                 ("Type", r["type"]), ("Security", r["security"]), ("Maker", maker),
@@ -3281,14 +3397,18 @@ def write_map(con, where: str, output: str, args):
                 ("Security seen", " / ".join(r["security_history"]) if r["security_history"] else None),
             ]
             poly = None
-            if fixes is not None and fixes.get((r["type"], r["mac"])):
-                poly, reach, n_fix, n_places = coverage_area(fixes[(r["type"], r["mac"])],
-                                                             (r["est_lat"], r["est_lon"]))
+            mine = (fixes or {}).get((r["type"], r["mac"]))
+            if coverage and mine:
+                poly, reach, n_fix, n_places = coverage_area(mine, (r["est_lat"], r["est_lon"]))
                 if not area_clear_of_zones(poly, zones):
                     poly = None
             if poly:
                 fields.append(("Heard over", heard_over_text(reach, n_fix, n_places, "the dot")))
-            pix = data.popup(popup_html(fields))
+            extra = ""
+            if coords and mine:
+                best = max(mine, key=lambda f: -999 if f[2] is None else f[2])
+                extra = strongest_html(best[0], best[1], best[2], len(mine))
+            pix = data.popup(popup_html(fields) + extra)
             if fixes is not None:
                 data.add_hits(wd_id, fixes.get((r["type"], r["mac"]), []))
             if poly:
@@ -3591,31 +3711,93 @@ BUILTIN_QUERIES = {
 }
 
 
-def list_queries(con) -> None:
-    print("Built-in queries (wd.py sql @NAME):\n")
-    w = max(len(k) for k in BUILTIN_QUERIES)
-    for k, (descr, _) in BUILTIN_QUERIES.items():
-        print(f"  @{k.ljust(w)}  {descr}")
-    saved = con.execute("SELECT name, value FROM saved WHERE kind = 'query' ORDER BY name").fetchall()
+def query_title(sql: str) -> str:
+    """A saved query's description: its leading '-- comment' line, or else the start of the SQL."""
+    first = sql.strip().splitlines()[0].strip() if sql.strip() else ""
+    if first.startswith("--"):
+        return first.lstrip("-").strip()
+    return " ".join(sql.split())[:70] + ("…" if len(" ".join(sql.split())) > 70 else "")
+
+
+def queries_text(saved: list | None, note: str = "") -> str:
+    """The built-in and saved queries, one per line, for `wd.py sql` and -h."""
+    names = list(BUILTIN_QUERIES) + [n for n, _ in saved or []]
+    w = max(len(k) for k in names) + 1
+    out = ["Built-in queries (wd.py sql @NAME):"]
+    out += [f"  {'@' + k:<{w}}  {d}" for k, (d, _) in BUILTIN_QUERIES.items()]
     if saved:
-        print("\nYour saved queries:\n")
-        for name, value in saved:
-            print(f"  @{name}  {' '.join(value.split())[:90]}")
-    print("\nSave your own:  wd.py save query NAME \"SELECT ...\"")
+        out += ["", "Your saved queries:"]
+        out += [f"  {'@' + n:<{w}}  {query_title(v)}" for n, v in saved]
+    if note:
+        out += ["", note]
+    out += ["", 'Save your own:  wd.py save query NAME "-- what it shows', 'SELECT ..."']
+    return "\n".join(out)
 
 
-def resolve_query(con, query: str) -> str:
-    """'@name' -> a saved query (yours first) or a built-in one."""
-    q = query.strip()
-    if not q.startswith("@"):
-        return q
-    name = q[1:]
+def saved_queries(con) -> list:
+    return con.execute("SELECT name, value FROM saved WHERE kind = 'query' ORDER BY name").fetchall()
+
+
+def list_queries(con) -> None:
+    print(queries_text(saved_queries(con)))
+
+
+def queries_help(argv: list) -> str:
+    """For -h: the query list, with your saved ones if the database can be read right now."""
+    db = DEFAULT_DB
+    for i, a in enumerate(argv):
+        if a == "--db" and i + 1 < len(argv):
+            db = argv[i + 1]
+        elif a.startswith("--db="):
+            db = a.split("=", 1)[1]
+    saved, note = None, ""
+    if Path(db).exists():
+        try:
+            con = duckdb.connect(db, read_only=True)
+            try:
+                saved = saved_queries(con)
+            finally:
+                con.close()
+        except duckdb.Error:
+            note = "(Your saved queries aren't shown: the database is in use, e.g. by the TUI.)"
+    return queries_text(saved, note)
+
+
+def query_by_name(con, name: str) -> str | None:
+    """A saved query (yours first) or a built-in one, or None."""
     mine = saved_get(con, "query", name)
     if mine:
         return mine
-    if name in BUILTIN_QUERIES:
-        return BUILTIN_QUERIES[name][1]
-    sys.exit(f"No saved or built-in query @{name}. List them: wd.py sql")
+    return BUILTIN_QUERIES[name][1] if name in BUILTIN_QUERIES else None
+
+
+# quoted strings and comments are matched first so an @ inside them is left alone
+QUERY_REF = re.compile(r"'(?:[^']|'')*'|--[^\n]*|/\*.*?\*/|@([A-Za-z0-9][A-Za-z0-9_-]*)", re.S)
+
+
+def resolve_query(con, query: str, _depth: int = 0) -> str:
+    """'@name' -> a saved or built-in query. Inside a longer query, each @name becomes that
+    query as a subquery, so you can filter or join one:
+        SELECT * FROM @car-devices-list WHERE kind = 'dashcam'
+    (an @ inside 'quotes' is left alone, as is a name that isn't a query)."""
+    q = query.strip()
+    if re.fullmatch(r"@[A-Za-z0-9][A-Za-z0-9_-]*", q):
+        found = query_by_name(con, q[1:])
+        if found is None:
+            sys.exit(f"No saved or built-in query {q}. List them: wd.py sql")
+        return resolve_query(con, found, _depth + 1) if _depth < 5 else found
+
+    def sub(m):
+        if not m.group(1):
+            return m.group(0)                       # a quoted string or a comment
+        found = query_by_name(con, m.group(1))
+        if found is None:
+            return m.group(0)
+        if re.sub(r"^(\s*--[^\n]*\n)*", "", found).lstrip().upper().startswith("COPY"):
+            sys.exit(f"@{m.group(1)} writes a file (COPY), so it can't be used inside another query.")
+        inner = resolve_query(con, found, _depth + 1) if _depth < 5 else found
+        return "(" + inner.strip().rstrip(";") + "\n)"   # newline ends a trailing -- comment
+    return QUERY_REF.sub(sub, q) if "@" in q else q
 
 
 def cmd_sql(args):
@@ -3623,6 +3805,7 @@ def cmd_sql(args):
     if not args.query:
         list_queries(con)
         return
+    asked = args.query.strip()
     args.query = resolve_query(con, args.query)
     print_table(con, "result", args.query)
     if args.map:
@@ -3630,15 +3813,20 @@ def cmd_sql(args):
         q = args.query.strip().rstrip(";")
         cols = {r[0].lower() for r in con.execute(f"DESCRIBE {q}").fetchall()}
         if "mac" not in cols:
-            sys.exit("--map needs a 'mac' column in the result (add it to your SELECT).")
+            hint = (f" This one counts devices; @{asked[1:]}-list has one row per device."
+                    if asked.startswith("@") and query_by_name(con, asked[1:] + "-list") else "")
+            sys.exit("--map needs a 'mac' column in the result (add it to your SELECT)." + hint)
         match = "q.mac = networks.mac" + (" AND q.type = networks.type" if "type" in cols else "")
-        write_map(con, f"EXISTS (SELECT 1 FROM ({q}) q WHERE {match})", args.map, args)
+        args.categories = query_categories(con, q, cols)
+        write_map(con, f"EXISTS (SELECT 1 FROM ({q}\n) q WHERE {match})", args.map, args)
 
 
 # --------------------------------------------------------------------------- main
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__,
+    # the query list only when help is asked for: it reads the database
+    qhelp = queries_help(sys.argv) if {"-h", "--help"} & set(sys.argv) else None
+    ap = argparse.ArgumentParser(description=__doc__, epilog=qhelp,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--db", default=DEFAULT_DB, help=f"DuckDB file (default: {DEFAULT_DB})")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -3707,6 +3895,10 @@ def main():
         p.add_argument("--coverage", action="store_true",
                        help="also shade the area each network was heard over (from its GPS fixes), "
                             "behind its dot; best with filters that pick a few networks")
+        p.add_argument("--coords", action="store_true",
+                       help="draw every spot each network was heard (click one for its coordinates) "
+                            "and add the strongest-signal spot to each popup, e.g. to check a "
+                            "possible camera against DeFlock / OpenStreetMap")
         p.add_argument("--no-routes", action="store_true", help="don't draw OUI SPY drive routes")
         p.add_argument("--no-ray", action="store_true", help="don't show Rayhunter alerts")
         p.add_argument("--ray-level", default="low", choices=["info", "low", "medium", "high"],
@@ -3723,7 +3915,8 @@ def main():
         p.add_argument("--session", help="OUI SPY wardrive ID(s), e.g. L34 or L33,L34")
         p.add_argument("--tag", help="only devices whose signature tags contain this text, e.g. axon")
         p.add_argument("--where", help="any SQL condition on the networks table, e.g. "
-                                       "\"best_rssi > -60 AND vendor ILIKE '%%ubiquiti%%'\"")
+                                       "\"best_rssi > -60 AND vendor ILIKE '%%ubiquiti%%'\"; "
+                                       "@NAME stands for a saved query")
 
     p = sub.add_parser("report", help="print a text summary (filters apply to every section)")
     p.add_argument("--top", type=int, default=15)
@@ -3784,7 +3977,8 @@ def main():
     p.add_argument("-y", "--yes", action="store_true", help="don't ask for confirmation")
     p.set_defaults(func=cmd_forget)
 
-    p = sub.add_parser("sql", help="run a query (or @NAME) and print the result; no query lists them")
+    p = sub.add_parser("sql", help="run a query (or @NAME) and print the result; no query lists them",
+                       epilog=qhelp, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("query", nargs="?", help='"SELECT ..." or @NAME (a saved or built-in query)')
     add_map_opts(p)
     p.set_defaults(func=cmd_sql)

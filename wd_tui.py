@@ -13,6 +13,8 @@ import http.server
 import io
 import re
 import shlex
+import shutil
+import subprocess
 import threading
 import webbrowser
 from datetime import datetime
@@ -25,7 +27,7 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import (DataTable, Footer, Header, Input, Label, OptionList, Static,
+from textual.widgets import (DataTable, Footer, Header, Input, Label, OptionList, Select, Static,
                              TabbedContent, TabPane)
 from textual.widgets.option_list import Option
 
@@ -105,6 +107,10 @@ class VimScroll(VerticalScroll):
 class VimOptionList(OptionList):
     BINDINGS = [Binding("j", "cursor_down", show=False), Binding("k", "cursor_up", show=False),
                 Binding("G", "last", show=False), Binding("g", "first", show=False)]
+
+
+# "nothing chosen" in a Select: Select.NULL in recent Textual, Select.BLANK in older versions
+NO_QUERY = getattr(Select, "NULL", None) or Select.BLANK
 
 
 def qword(t: str) -> str:
@@ -198,13 +204,14 @@ class PickScreen(ModalScreen[str | None]):
                             background: $surface; padding: 0 1; }
     """
 
-    def __init__(self, items: list[tuple[str, str]]):
+    def __init__(self, items: list[tuple[str, str]], title: str | None = None):
         super().__init__()
         self._items = items
+        self._title = title or "Saved filters, places and queries (j/k to move, Enter adds it to the filter, Esc closes)"
 
     def compose(self) -> ComposeResult:
         with Vertical():
-            yield Label("Saved filters and places (j/k to move, Enter adds it to the filter, Esc closes)")
+            yield Label(self._title)
             yield VimOptionList(*[Option(Text(label), id=word) for word, label in self._items])
 
     def on_mount(self) -> None:
@@ -218,11 +225,44 @@ class PickScreen(ModalScreen[str | None]):
         self.dismiss(None)
 
 
+class ResultScreen(ModalScreen):
+    """A query's result table (j/k, gg/G, h/l); Esc or q closes it."""
+    BINDINGS = [Binding("escape,q", "dismiss", "Close")]
+    DEFAULT_CSS = """
+    ResultScreen { align: center middle; }
+    ResultScreen > Vertical { width: 95%; height: 85%; border: round $accent;
+                              background: $surface; padding: 0 1; }
+    ResultScreen VimTable { height: 1fr; }
+    """
+
+    def __init__(self, title: str, cols: list[str], rows: list, note: str = ""):
+        super().__init__()
+        self._title, self._cols, self._rows, self._note = title, cols, rows, note
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Label(Text(self._title, style=TITLE))
+            if self._note:
+                yield Label(Text(self._note, style="dim"))
+            yield VimTable(id="result-table", cursor_type="row", zebra_stripes=True)
+
+    def on_mount(self) -> None:
+        t = self.query_one(VimTable)
+        for c in self._cols:
+            t.add_column(c)
+        for r in self._rows:
+            t.add_row(*[Text("" if v is None else self.app.wd.fmt(v)) for v in r])
+        t.focus()
+
+
 class WdApp(App):
     TITLE = "wd"
     SUB_TITLE = "wardrive analysis"
     CSS = """
     #status { height: 1; padding: 0 1; color: $text-muted; }
+    #filter-row { height: auto; }
+    #filter { width: 1fr; }
+    #query-select { width: 44; }
     #tabs { height: 1fr; }
     TabPane { height: 1fr; padding: 0; }
     #devices-table, #wardrive-table, #ray-table { height: 1fr; }
@@ -250,6 +290,9 @@ class WdApp(App):
         Binding("e", "export", "Export"),
         Binding("s", "save", "Save filter"),
         Binding("at", "pick", "Saved"),
+        Binding("Q", "queries", "Queries"),
+        Binding("y", "yank", "Copy MAC"),
+        Binding("Y", "yank_all", "Copy all MACs", show=False),
         Binding("b", "build", "Rebuild"),
         Binding("f1", "fields", "Fields"),
         Binding("q", "quit", "Quit"),
@@ -270,9 +313,11 @@ class WdApp(App):
     # ------------------------------------------------------------------ layout
     def compose(self) -> ComposeResult:
         yield Header()
-        yield Input(placeholder="filter words, e.g.  tag~flock sec=open not random   "
-                                "(Enter applies, Esc goes back, F1 lists them, @ picks a saved one)",
-                    id="filter", select_on_focus=False)
+        with Horizontal(id="filter-row"):
+            yield Input(placeholder="filter words, e.g.  tag~flock sec=open not random   "
+                                    "(Enter applies, Esc goes back, F1 lists them, @ picks a saved filter or query)",
+                        id="filter", select_on_focus=False)
+            yield Select([], prompt="Queries", id="query-select")
         yield Label("", id="status")
         with TabbedContent(id="tabs"):
             with TabPane("Devices", id="tab-devices"):
@@ -296,6 +341,7 @@ class WdApp(App):
     def on_mount(self) -> None:
         self.theme = getattr(self, "start_theme", THEME)
         self.refresh_all()      # builds the networks table first if it's missing or outdated
+        self.load_query_options()
         self.query_one("#devices-table", DataTable).focus()
 
     # ------------------------------------------------------------------ helpers
@@ -326,6 +372,13 @@ class WdApp(App):
             return
         self.terms, self.where, self.zones = terms, where, zones
         self.refresh_all()
+        self.sync_query_select()
+
+    def set_terms(self, terms: list[str]) -> None:
+        """Put words in the filter box and apply them, as if typed."""
+        text = " ".join(qword(t) for t in terms)
+        self.query_one("#filter", Input).value = text
+        self.apply_filter(text)
 
     def refresh_all(self) -> None:
         if not self.wd.networks_current(self.con):
@@ -594,11 +647,12 @@ class WdApp(App):
             if word in ("q", "q!", "quit", "qa", "wq", "x"):
                 self.exit()
             elif word in ("map", "m"):
-                # :map [group [METERS]] [coverage]
+                # :map [group [METERS]] [coverage] [coords]
                 #   group: one bubble per access point / same SSID nearby
                 #   coverage: also shade the area each network was heard over
+                #   coords: draw every spot heard, with coordinates and OSM/DeFlock links
                 parts = rest.split()
-                group, coverage = None, False
+                group, coverage, coords = None, False, False
                 i = 0
                 while i < len(parts):
                     w = parts[i].lower()
@@ -609,11 +663,13 @@ class WdApp(App):
                             i += 1
                     elif w in ("coverage", "cov", "c"):
                         coverage = True
+                    elif w in ("coords", "xy"):
+                        coords = True
                     else:
-                        self.notify("Usage: :map [group [METERS]] [coverage]", severity="warning")
+                        self.notify("Usage: :map [group [METERS]] [coverage] [coords]", severity="warning")
                         return
                     i += 1
-                self.action_map(group, coverage)
+                self.action_map(group, coverage, coords)
             elif word in ("e", "export", "w", "write") and rest:
                 self.do_export(rest)
             elif word in ("e", "export", "w", "write"):
@@ -626,6 +682,13 @@ class WdApp(App):
                 box = self.query_one("#filter", Input)
                 box.value = rest
                 self.apply_filter(rest)
+            elif word in ("query", "qu", "sql"):
+                if not rest:
+                    self.action_queries()
+                elif rest.lower() in ("off", "none", "clear"):
+                    self.clear_query()
+                else:
+                    self.run_query(rest.lstrip("@"))
             elif word in ("help", "h", "fields"):
                 self.action_fields()
             elif word in ("theme",) and rest:
@@ -635,7 +698,7 @@ class WdApp(App):
                     self.notify(f"Unknown theme: {e}", severity="error", markup=False)
             else:
                 self.notify(f"Unknown command: {cmd}  (try :q :map :w FILE :save NAME :filter WORDS "
-                            ":build :help :theme NAME)", severity="warning", markup=False)
+                            ":query NAME :build :help :theme NAME)", severity="warning", markup=False)
         self.push_screen(AskScreen(":", ""), run)
 
     def action_tab(self, tab: str) -> None:
@@ -661,6 +724,7 @@ class WdApp(App):
             "SELECT name, value FROM saved WHERE kind = 'filter' ORDER BY name").fetchall()]
         items += [(f"near={n},300", f"place   near={n},300   ({v})") for n, v in self.con.execute(
             "SELECT name, value FROM saved WHERE kind = 'place' ORDER BY name").fetchall()]
+        items += [(f"@{n}", f"query   @{n}   {d}") for n, k, d in self.query_list() if k == "devices"]
         if not items:
             self.notify("Nothing saved yet. Press s to save the current filter.")
             return
@@ -671,6 +735,134 @@ class WdApp(App):
                 box.value = (box.value.rstrip() + " " + word).strip()
                 box.focus()
         self.push_screen(PickScreen(items), add)
+
+    # ------------------------------------------------------------------ queries
+    def query_kind(self, sql: str) -> str:
+        """'devices' (has a mac column: narrows the device list), 'table', or 'file' (COPY)."""
+        if re.sub(r"^(\s*--[^\n]*\n)*", "", sql).lstrip().upper().startswith("COPY"):
+            return "file"
+        try:
+            cols = {r[0].lower() for r in self.con.execute(f"DESCRIBE {sql.strip().rstrip(';')}").fetchall()}
+        except Exception:  # noqa: BLE001 - a broken query still gets listed; running it shows the error
+            return "table"
+        return "devices" if "mac" in cols else "table"
+
+    def resolved(self, name: str) -> str | None:
+        try:
+            return self.wd.resolve_query(self.con, "@" + name)
+        except SystemExit:
+            return None
+
+    def query_words(self) -> list[str]:
+        """Filter words that are @queries (not saved filters)."""
+        out = []
+        for t in self.terms:
+            name = t.lstrip("!")
+            if name.startswith("@") and self.wd.saved_get(self.con, "filter", name[1:]) is None \
+                    and self.wd.query_by_name(self.con, name[1:]) is not None:
+                out.append(t)
+        return out
+
+    def query_list(self) -> list[tuple[str, str, str]]:
+        """(name, kind, description) for every built-in and saved query."""
+        names = [(n, d) for n, (d, _) in self.wd.BUILTIN_QUERIES.items()]
+        saved = self.wd.saved_queries(self.con)
+        mine = {n for n, _ in saved}
+        names = [(n, d) for n, d in names if n not in mine] + [(n, self.wd.query_title(v)) for n, v in saved]
+        out = []
+        for n, d in sorted(names):
+            sql = self.resolved(n)
+            out.append((n, self.query_kind(sql) if sql else "table", d))
+        return out
+
+    def action_queries(self) -> None:
+        what = {"devices": "filters devices", "table": "shows a table", "file": "writes a file"}
+        items = []
+        active = self.query_words()
+        if active:
+            items.append(("__off__", f"(remove {' '.join(active)} from the filter)"))
+        queries = self.query_list()
+        w = max((len(n) for n, _, _ in queries), default=10) + 1
+        items += [(n, f"{'@' + n:<{w}} {what[k]:<15} {d}") for n, k, d in queries]
+        if not items:
+            self.notify("No queries yet. Save one with  wd.py save query NAME \"SELECT ...\"")
+            return
+
+        def chosen(name: str | None) -> None:
+            if name == "__off__":
+                self.clear_query()
+            elif name:
+                self.run_query(name)
+        self.push_screen(PickScreen(items, "Queries (j/k to move, Enter runs it, Esc closes). Ones that filter "
+                                           "devices go in the filter box as @name, like a saved filter."), chosen)
+
+    # the Queries dropdown beside the filter box
+    def load_query_options(self) -> None:
+        tag = {"devices": "", "table": "  (table)", "file": "  (writes a file)"}
+        try:
+            opts = [(Text(f"@{n}{tag[k]}"), n) for n, k, _ in self.query_list()]
+            self.query_one("#query-select", Select).set_options(opts)
+            self._query_kinds = {n: k for n, k, _ in self.query_list()}
+        except Exception as e:  # noqa: BLE001 - a broken saved query shouldn't stop the app
+            self.set_status(f"Queries: {e}", error=True)
+        self.sync_query_select()
+
+    def current_query(self):
+        """The dropdown value that matches the filter words: their first @query, or blank."""
+        names = getattr(self, "_query_kinds", {})
+        for t in self.query_words():
+            if t.startswith("@") and t[1:] in names:
+                return t[1:]
+        return NO_QUERY
+
+    def sync_query_select(self) -> None:
+        sel = self.query_one("#query-select", Select)
+        want = self.current_query()
+        if sel.value != want:
+            sel.value = want
+
+    @on(Select.Changed, "#query-select")
+    def query_chosen(self, event: Select.Changed) -> None:
+        if event.value == self.current_query():
+            return                       # the dropdown just caught up with the filter words
+        if event.value == NO_QUERY:
+            self.clear_query()
+        else:
+            self.run_query(str(event.value))
+            self.sync_query_select()     # a table or file query leaves the filter as it was
+
+    def clear_query(self) -> None:
+        active = self.query_words()
+        if active:
+            self.notify(f"Removed {' '.join(active)}.")
+            self.set_terms([t for t in self.terms if t not in active])
+
+    def run_query(self, name: str) -> None:
+        sql = self.resolved(name)
+        if sql is None:
+            self.notify(f"No saved or built-in query @{name}.", severity="warning", markup=False)
+            return
+        kind = self.query_kind(sql)
+        q = sql.strip().rstrip(";")
+        try:
+            if kind == "file":
+                self.con.execute(q)
+                self.notify(f"Ran @{name}; it writes its file in {Path.cwd()}.", markup=False)
+                return
+            if kind == "devices":
+                active = self.query_words()
+                self.set_terms([t for t in self.terms if t not in active] + [f"@{name}"])
+                self.action_tab("tab-devices")
+                return
+            cur = self.con.execute(q)
+            cols = [d[0] for d in cur.description]
+            rows = cur.fetchmany(5001)
+        except Exception as e:  # noqa: BLE001 - show the database's message
+            self.set_status(f"@{name}: {e}", error=True)
+            return
+        note = "first 5,000 rows" if len(rows) > 5000 else f"{len(rows):,} rows"
+        self.push_screen(ResultScreen(f"@{name}", cols, rows[:5000],
+                                      f"{note}; this one counts or summarises, so it can't filter the device list"))
 
     def action_save(self) -> None:
         if not self.terms:
@@ -690,21 +882,25 @@ class WdApp(App):
         self.con.execute("INSERT OR REPLACE INTO saved VALUES ('filter', ?, ?)", [name, value])
         self.notify(f"Saved as @{name}: {value}", markup=False)
 
-    def map_args(self, group_ssid: float | None = None, coverage: bool = False) -> argparse.Namespace:
+    def map_args(self, group_ssid: float | None = None, coverage: bool = False,
+                 coords: bool = False) -> argparse.Namespace:
         return argparse.Namespace(limit=30000, heatmap=False, tiles="osm", attr=None, serve=False,
                                   port=8765, zones=self.zones, no_routes=False, no_ray=False,
-                                  ray_level="low", group_ssid=group_ssid, coverage=coverage)
+                                  ray_level="low", group_ssid=group_ssid, coverage=coverage,
+                                  coords=coords,
+                                  categories=self.wd.categories_from_terms(self.con, self.terms))
 
     def action_map_coverage(self) -> None:
         """M: the map with each network's coverage area (same as :map coverage)."""
         self.action_map(coverage=True)
 
-    def action_map(self, group_ssid: float | None = None, coverage: bool = False) -> None:
+    def action_map(self, group_ssid: float | None = None, coverage: bool = False,
+                   coords: bool = False) -> None:
         if not self.wd.networks_current(self.con):
             self.notify("The networks table is still being updated; try again in a moment.")
             return
         self.set_status("Drawing the map...")
-        self.make_map(self.where, self.map_args(group_ssid, coverage))
+        self.make_map(self.where, self.map_args(group_ssid, coverage, coords))
 
     @work(thread=True, exclusive=True, group="map")
     def make_map(self, where: str, args: argparse.Namespace) -> None:
@@ -736,6 +932,43 @@ class WdApp(App):
                     continue
             threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
         return f"http://127.0.0.1:{self.httpd.server_address[1]}/"
+
+    def copy_text(self, text: str) -> str:
+        """Copy to the clipboard: wl-copy/xclip/xsel when installed, else the terminal (OSC 52)."""
+        for cmd in (["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]):
+            if shutil.which(cmd[0]):
+                try:
+                    subprocess.run(cmd, input=text.encode(), check=True, timeout=5,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    return cmd[0]
+                except (OSError, subprocess.SubprocessError):
+                    continue
+        self.copy_to_clipboard(text)   # needs a terminal that supports OSC 52
+        return "terminal"
+
+    def action_yank(self) -> None:
+        t = self.query_one("#devices-table", DataTable)
+        if not t.row_count:
+            return
+        try:
+            key = t.coordinate_to_cell_key(t.cursor_coordinate).row_key.value
+        except Exception:  # noqa: BLE001
+            return
+        if not key or "|" not in key:
+            return
+        mac = key.split("|", 1)[1]
+        how = self.copy_text(mac)
+        self.notify(f"Copied {mac}" + (" (via terminal; paste may not work everywhere)" if how == "terminal" else ""),
+                    markup=False)
+
+    def action_yank_all(self) -> None:
+        macs = [m for (m,) in self.con.execute(
+            f"SELECT DISTINCT mac FROM networks WHERE {self.where} ORDER BY mac").fetchall()]
+        if not macs:
+            return
+        how = self.copy_text("\n".join(macs) + "\n")
+        self.notify(f"Copied {len(macs):,} MACs (one per line)"
+                    + (" via terminal" if how == "terminal" else ""), markup=False)
 
     def action_export(self) -> None:
         def export(name: str | None) -> None:

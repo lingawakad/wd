@@ -85,10 +85,12 @@ Keys are vim-style:
 | `J` `K` | Scroll the device detail pane |
 | `gt` `gT`, `H` `L`, or `1` to `4` | Next tab / previous tab / a specific tab |
 | `/` | Edit the filter. The cursor goes to the end, so you can add words. Enter applies; Esc drops the edit and goes back, like vim's command line. |
-| `:` | Command line: `:q`, `:map` (`:map group [M]` merges related networks into bubbles, `:map coverage` shades where each was heard), `:w FILE` (export), `:save NAME`, `:filter WORDS`, `:build`, `:help`, `:theme NAME` |
+| `:` | Command line: `:q`, `:map` (`:map group [M]` merges related networks into bubbles, `:map coverage` shades where each was heard, `:map coords` draws each spot heard with its coordinates), `:w FILE` (export), `:save NAME`, `:filter WORDS`, `:build`, `:help`, `:theme NAME` |
 | `m` / `e` / `s` | Map / export / save the current filter |
+| `Q` | Queries, with descriptions (also the **Queries** dropdown beside the filter box). One with a `mac` column goes in the filter box as `@NAME`, replacing any query already there; typed filter words stay, and maps get a layer per `kind`/`category`. Others open as a table or write their file. Typing `@NAME` works too, and `@` lists queries with the saved filters. `:query NAME`, `:query off` removes query words |
 | `M` | Map with coverage: each network's dot plus the shaded area it was heard over (same as `:map coverage`) |
 | `@` | Pick a saved filter or place (`j` `k` to move, Enter to add) |
+| `y` / `Y` | Copy the selected device's MAC / every MAC matching the filter, one per line (uses `wl-copy` or `xclip` if installed, else the terminal's clipboard) |
 | `b` | Rebuild, after an `ingest` in another terminal |
 | `F1` | The filter-word reference (`j` `k` `gg` `G` scroll, `q` or Esc closes) |
 | `q` | Quit |
@@ -212,11 +214,15 @@ Counts the Wi-Fi networks on each channel within the filters, with signals of -7
 
 ```bash
 python wd.py sql @wpa3-by-vendor
-python wd.py save query cafes "SELECT ssid, security, mac FROM networks WHERE ssid ILIKE '%cafe%'"
+python wd.py save query cafes "-- cafe Wi-Fi and its security
+SELECT ssid, security, mac FROM networks WHERE ssid ILIKE '%cafe%'"
 python wd.py sql @cafes --map cafes.html
+python wd.py sql "SELECT * FROM @cafes WHERE security = 'Open'" --map open-cafes.html
 ```
 
-A saved query with the same name as a built-in one replaces it. `save list` shows everything saved, and `save rm NAME` removes one.
+`--map` draws the devices whose `mac` is in the result, so a query that counts devices (one row per group) can't be mapped: keep a one-row-per-device version alongside it. If the result has a `category` or `kind` column, the map's layer list uses it (one layer and colour per category, e.g. dashcam, phone key, hotspot) instead of security types. Inside a longer query, `@NAME` stands for that saved or built-in query as a subquery, so you can filter, join or count one without copying it; an `@` inside quotes or a comment is left alone. A query with a `mac` column also works as a filter word, anywhere filter words do: `wd.py map @car-devices-list sec=open --serve`, `wd.py report not @car-devices-list`, or in the TUI's filter box. Its map gets one layer per `kind`/`category`. (A saved filter with the same name wins.) Saved queries can use other saved queries, and so can `--where` on `map`, `report` and `export`: `wd.py map type=wifi --where "mac NOT IN (SELECT mac FROM @car-devices-list)"` maps Wi-Fi without the cars.
+
+A `-- comment` on the query's first line becomes its description. `wd.py -h` and `wd.py sql -h` list every query, built-in and saved, with descriptions; the saved ones are left out while another program (such as the TUI) has the database open. A saved query with the same name as a built-in one replaces it. `save list` shows everything saved, and `save rm NAME` removes one.
 
 ### Filters, and mapping what you're looking at
 
@@ -252,6 +258,20 @@ python wd.py map type=wifi near=home,500 --coverage --group-ssid --serve
 ```
 
 What you see is where you happened to drive, not the access point's true range: a network heard along one road shows up as a stretched shape along that road. Coverage for thousands of networks at once is a blur, so pick a few with filters. In the TUI, `:map coverage`, or `:map group coverage`. With `not near=`, fixes inside the zone are left out, and any area that would overlap the zone isn't drawn at all, so a shape can't stretch across your home.
+
+### Coordinates, e.g. to check a camera against DeFlock
+
+Every popup ends with the estimated position and two links: **OSM** opens OpenStreetMap's "query features" at that spot, which lists what's mapped there (DeFlock's ALPR entries are OpenStreetMap objects, so a mapped camera shows up as a surveillance node), and **DeFlock** opens DeFlock's map there. `--coords` adds more:
+
+```bash
+python wd.py map tag~flock --coords --serve
+python wd.py sql "SELECT * FROM @car-devices-list WHERE kind = 'phone key'" --map keys.html --coords
+```
+
+- each popup gets the spot where the signal was strongest, which is usually closer to a fixed transmitter than the estimate (a signal-weighted average)
+- selecting a network draws every spot it was heard, coloured by signal strength; hovering one shows its signal, time and coordinates, and clicking it opens them with the same links
+
+It's like `--coverage` without the shaded areas, and the two can be combined. In the TUI: `:map coords`.
 
 `--db other.duckdb` (placed before the subcommand) uses a different database. `map` and `export` accept `--type WIFI|BLE,BT`, `--security "Open,WEP"`, `--since 2026-11-01`, `--ssid '%guest%'` and `--session L34` (OUI SPY wardrive IDs, comma-separated).
 

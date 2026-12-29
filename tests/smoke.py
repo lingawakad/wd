@@ -122,7 +122,20 @@ def checks(tmp: Path) -> None:
     run("sql", "@followers", cwd=d, expect="Tile")
     run("save", "query", "cafes", "SELECT ssid, security FROM networks WHERE ssid = 'Cafe'", cwd=d)
     run("sql", "@cafes", cwd=d, expect="Cafe")
+    # a saved query used inside another, with an @ in a string and a comment left alone
+    run("save", "query", "cafe-macs", "-- see @cafes\nSELECT mac, type, ssid FROM networks WHERE ssid = 'Cafe'", cwd=d)
+    run("sql", "SELECT count(*) AS n, '@cafes' AS lit FROM @cafe-macs", cwd=d, expect="@cafes")
+    run("sql", "SELECT * FROM @cafe-macs", "--map", "cafes.html", cwd=d, expect="Wrote")
+    run("sql", "SELECT mac, type, 'cafe ' || security AS kind FROM networks WHERE ssid = 'Cafe'",
+        "--map", "kinds.html", cwd=d, expect="Layers: one per category")
+    run("map", "type=wifi", "--where", "mac NOT IN (SELECT mac FROM @cafe-macs)", "-o", "nc.html", cwd=d, expect="Wrote")
+    run("map", "@cafe-macs", "-o", "qw.html", cwd=d, expect="Wrote")              # a query as a filter word
+    run("report", "not", "@cafe-macs", cwd=d, expect="Overview")
     run("map", "follower", "--coverage", "-o", "f.html", cwd=d, expect="1 devices")
+    run("map", "follower", "--coords", "-o", "fc.html", cwd=d, expect="1 devices")
+    page = (d / "fc.html").read_text()
+    if "Strongest signal" not in page or "openstreetmap.org/query" not in page:
+        sys.exit("FAILED: --coords should add the strongest-signal spot and OSM links")
 
 
 def btclassic_v2_csv(path: Path, start: datetime) -> None:
