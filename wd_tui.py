@@ -999,8 +999,10 @@ class WdApp(App):
         return f"http://127.0.0.1:{self.httpd.server_address[1]}/"
 
     def copy_text(self, text: str) -> str:
-        """Copy to the clipboard: wl-copy/xclip/xsel when installed, else the terminal (OSC 52)."""
-        for cmd in (["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]):
+        """Copy to the clipboard: wl-copy/xclip/xsel, pbcopy or clip.exe when there, else the
+        terminal (OSC 52)."""
+        for cmd in (["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"],
+                    ["pbcopy"], ["clip.exe"]):                     # Linux, then macOS, then Windows
             if shutil.which(cmd[0]):
                 try:
                     subprocess.run(cmd, input=text.encode(), check=True, timeout=5,

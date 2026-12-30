@@ -20,6 +20,29 @@ python3 -m venv ~/.venvs/wd && . ~/.venvs/wd/bin/activate
 pip install -r requirements.txt        # duckdb, folium, textual (textual only for the TUI)
 ```
 
+### Windows and macOS
+
+wd is developed on Linux, but CI runs the full smoke test on Windows and macOS on every push. On **Windows**, install Python from python.org (or `winget install Python.Python.3.13`), then in PowerShell:
+
+```powershell
+py -m venv $HOME\.venvs\wd; & $HOME\.venvs\wd\Scripts\Activate.ps1
+py -m pip install -r requirements.txt
+py wd.py
+```
+
+A shortcut like the fish function, for your PowerShell profile (`notepad $PROFILE`):
+
+```powershell
+function wd { py "$HOME\github\wd\wd.py" --db "$HOME\github\wd\wardrive.duckdb" @args }
+```
+
+- Wildcards work even though PowerShell doesn't expand them: `wd ingest E:\*.csv` (wd expands them itself).
+- The TUI is best in Windows Terminal, which recent Windows versions include. `y` copies with `clip.exe`.
+- `ingest --wait` takes a drive letter for the SD card, e.g. `wd ingest E:\ --wait`. `--notify` prints its summary instead of showing a desktop notification.
+- The systemd service in this README is Linux-only. On Windows, Task Scheduler can start `ingest --watch` at logon.
+
+On **macOS** everything works as on Linux, with `python3` in place of `python`: `--notify` uses Notification Center and `y` copies with `pbcopy`.
+
 ## Workflow
 
 ```bash
@@ -623,7 +646,7 @@ DuckDB's own CLI also has a browser UI (`duckdb -ui wardrive.duckdb`) that's han
 
 GitHub runs these on every push and pull request (`.github/`):
 
-- **CI:** ruff checks for real bugs, and the smoke test runs on Python 3.12 and the newest release, plus once with the oldest library versions `requirements.txt` allows.
+- **CI:** ruff checks for real bugs, and the smoke test runs on Linux with Python 3.12 and the newest release, once with the oldest library versions `requirements.txt` allows, and on Windows and macOS.
 - **CodeQL:** GitHub's security scan, also run weekly. Results appear under Security, then Code scanning.
 - **Dependabot:** weekly PRs for new duckdb, folium and textual releases (each one runs the smoke test), and monthly PRs for the Actions themselves.
 

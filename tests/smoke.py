@@ -18,8 +18,8 @@ WD = [sys.executable, str(ROOT / "wd.py")]
 
 
 def run(*args, cwd, expect=None):
-    r = subprocess.run(WD + ["--db", "smoke.duckdb", *args], cwd=cwd,
-                       capture_output=True, text=True, timeout=300)
+    r = subprocess.run(WD + ["--db", "smoke.duckdb", *args], cwd=cwd, capture_output=True,
+                       encoding="utf-8", errors="replace", timeout=300)
     out = r.stdout + r.stderr
     print(f"$ wd.py {' '.join(args)}\n" + "\n".join("    " + line for line in out.strip().splitlines()[-8:]))
     if r.returncode != 0:
@@ -31,7 +31,8 @@ def run(*args, cwd, expect=None):
 
 def run_fails(*args, cwd, expect):
     """A command that should refuse, saying `expect`."""
-    r = subprocess.run(WD + ["--db", "smoke.duckdb", *args], cwd=cwd, capture_output=True, text=True, timeout=300)
+    r = subprocess.run(WD + ["--db", "smoke.duckdb", *args], cwd=cwd, capture_output=True,
+                       encoding="utf-8", errors="replace", timeout=300)
     out = r.stdout + r.stderr
     print(f"$ wd.py {' '.join(args)}   (should fail)\n    " + (out.strip().splitlines() or [""])[-1])
     if r.returncode == 0 or expect not in out:
@@ -95,7 +96,7 @@ def wigle_csv(path: Path, start: datetime, n: int = 60) -> None:
                          f"{lon + rnd.uniform(-1e-4, 1e-4):.6f},50,{rnd.choice([5, 10, 20])},WIFI")
         lines.append(f"C0:FF:EE:00:00:{i % 16:02X},Tag{i % 3},Misc [LE],{t:%Y-%m-%d %H:%M:%S},0,"
                      f"{rnd.randint(-95, -60)},{lat:.6f},{lon:.6f},50,10,BLE")
-    path.write_text("\n".join(lines) + "\n")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def btclassic_csv(path: Path, start: datetime) -> None:
@@ -104,7 +105,7 @@ def btclassic_csv(path: Path, start: datetime) -> None:
     for i in range(5):
         t = start + timedelta(seconds=30 * i)
         rows.append(f"{t:%Y-%m-%dT%H:%M:%SZ},00:1E:AE:00:00:0{i},\"CAR, {i}\",0x240420,-6{i},{i + 2},1")
-    path.write_text("\n".join(rows) + "\n")
+    path.write_text("\n".join(rows) + "\n", encoding="utf-8")
 
 
 def drives_csvs(folder: Path) -> None:
@@ -137,7 +138,7 @@ def drives_csvs(folder: Path) -> None:
         for i in range(12):                                  # background, mostly on channel 6 / 36
             add(f"60:00:00:00:{day:02X}:{i:02X}", f"Home{day}{i}", "[WPA2-PSK-CCMP][ESS]",
                 [6, 6, 6, 1, 11, 36, 36, 44, 149, 6, 11, 6][i], -60 - i, i * 1e-4, 0)
-        (folder / f"drive{day + 1}.csv").write_text("\n".join(rows) + "\n")
+        (folder / f"drive{day + 1}.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
 
 
 def checks(tmp: Path) -> None:
@@ -182,10 +183,10 @@ def checks(tmp: Path) -> None:
     run("sql", "@cafe-macs", "-m", cwd=d, expect="Wrote map-cafe-macs.html")
     run("map", "follower", "-cp", cwd=d, expect="Wrote map-follower.html")           # bundled short flags
     run("map", "-l", "type", "-o", "lt.html", cwd=d, expect="security filter")       # layers by type + filter
-    if '"filter":{"title":"Security filter"' not in (d / "lt.html").read_text():
+    if '"filter":{"title":"Security filter"' not in (d / "lt.html").read_text(encoding="utf-8"):
         sys.exit("FAILED: a map not layered by security should carry the security filter")
     run("map", "-o", "ls.html", cwd=d, expect="Layers: by security.")              # the default for Wi-Fi
-    page = (d / "map-follower.html").read_text()
+    page = (d / "map-follower.html").read_text(encoding="utf-8")
     if "Heard over" not in page or "Strongest signal" not in page:
         sys.exit("FAILED: -cp should mean --coverage --coords")
     run_fails("report", "vendr=x", cwd=d, expect="did you mean vendor")             # friendly errors
@@ -202,12 +203,12 @@ def checks(tmp: Path) -> None:
     run_fails("save", "query", "cafe-macs", "SELECT * FROM @loop-a", cwd=d, expect="refers back to itself")
     run("sql", "SELECT mac, type, '<b>x</b>' AS kind FROM networks WHERE ssid = 'Cafe'",
         "--map", "esc.html", cwd=d, expect="Wrote")
-    if "&lt;b&gt;x&lt;/b&gt;" not in (d / "esc.html").read_text():
+    if "&lt;b&gt;x&lt;/b&gt;" not in (d / "esc.html").read_text(encoding="utf-8"):
         sys.exit("FAILED: map layer names should be HTML-escaped")
     run("report", "not", "@cafe-macs", cwd=d, expect="Overview")
     run("map", "follower", "--coverage", "-o", "f.html", cwd=d, expect="1 devices")
     run("map", "follower", "--coords", "-o", "fc.html", cwd=d, expect="1 devices")
-    page = (d / "fc.html").read_text()
+    page = (d / "fc.html").read_text(encoding="utf-8")
     if "Strongest signal" not in page or "openstreetmap.org/query" not in page:
         sys.exit("FAILED: --coords should add the strongest-signal spot and OSM links")
 
@@ -223,7 +224,7 @@ def btclassic_v2_csv(path: Path, start: datetime) -> None:
         t = start + timedelta(seconds=10 * (i + 1))
         rows.append(f"{t:%Y-%m-%dT%H:%M:%SZ},00:1E:AE:00:10:0{i},\"CAR {i}\",0x240420,-6{i},{i + 3},1,"
                     f"{60000 + 10000 * (i + 1)},{51.5 + i * 0.001:.6f},-0.120000,6")
-    path.write_text("\n".join(rows) + "\n")
+    path.write_text("\n".join(rows) + "\n", encoding="utf-8")
 
 
 WIGLE_HEAD = ("WigleWifi-1.4,appRelease=smoke,model=t,release=1,device=t,display=t,board=t,brand=t\n"
@@ -251,7 +252,7 @@ def loop_csvs(folder: Path) -> None:
                     ssid = a["ssid"] + ("-new" if late and 30 <= i < 35 else "")
                     auth = "[ESS]" if late and 20 <= i < 30 else "[WPA2-PSK-CCMP][ESS]"
                     lines.append(f"{a['mac']},{ssid},{auth},{ts:%Y-%m-%d %H:%M:%S},6,-60,{la:.6f},{lo:.6f},50,5,WIFI")
-        (folder / f"loop{d:02d}.csv").write_text(WIGLE_HEAD + "\n".join(lines) + "\n")
+        (folder / f"loop{d:02d}.csv").write_text(WIGLE_HEAD + "\n".join(lines) + "\n", encoding="utf-8")
 
 
 def line_csvs(folder: Path) -> None:
@@ -272,7 +273,7 @@ def line_csvs(folder: Path) -> None:
                 lines.append(f"AA:00:00:00:00:02,Parked,Misc [LE],{ts},0,-80,{la:.6f},{lo:.6f},50,5,BLE")
             if 100 + 80 * d <= k < 110 + 80 * d:
                 lines.append(f"AA:00:00:00:00:03,Crosser,Misc [LE],{ts},0,-75,{la:.6f},{lo:.6f},50,5,BLE")
-        (folder / f"line{d}.csv").write_text(WIGLE_HEAD + "\n".join(lines) + "\n")
+        (folder / f"line{d}.csv").write_text(WIGLE_HEAD + "\n".join(lines) + "\n", encoding="utf-8")
 
 
 def new_in_0_2(tmp: Path) -> None:
@@ -305,24 +306,24 @@ def new_in_0_2(tmp: Path) -> None:
     (e / "alpr.json").write_text(json.dumps({"elements": [
         {"type": "node", "id": 11, "lat": 38.3001, "lon": -78.2995, "tags": {"man_made": "surveillance",
          "surveillance:type": "ALPR", "manufacturer": "Flock Safety"}},
-        {"type": "node", "id": 12, "lat": 39.0, "lon": -77.0, "tags": {"surveillance:type": "ALPR"}}]}))
+        {"type": "node", "id": 12, "lat": 39.0, "lon": -77.0, "tags": {"surveillance:type": "ALPR"}}]}), encoding="utf-8")
     run_fails("report", "unmapped", cwd=e, expect="needs the known cameras loaded first")
     run("cameras", "query", cwd=e, expect="surveillance:type")
     run("cameras", "import", "alpr.json", cwd=e, expect="Loaded 2 known cameras.")
     run("report", "mapped", cwd=e, expect="Filtered to")
     run("report", "camera=..500", cwd=e, expect="Filtered to")
     run("map", "mapped", "-o", "cams.html", cwd=e, expect="Wrote cams.html")
-    if "Nearest known camera" not in (e / "cams.html").read_text():
+    if "Nearest known camera" not in (e / "cams.html").read_text(encoding="utf-8"):
         sys.exit("FAILED: map popups should name the nearest known camera")
     run("map", "-l", "camera", "-o", "camlayers.html", cwd=e, expect="by distance to the nearest known camera")
-    page = (e / "camlayers.html").read_text()
+    page = (e / "camlayers.html").read_text(encoding="utf-8")
     if "no known camera within 400 m" not in page or "none within 1 km" not in page:
         sys.exit("FAILED: camera layers, and popups saying when no known camera is near")
 
     # WiGLE export: home left out, files marked, re-runs only take new ones
     run("save", "place", "home", "38.30,-78.30", cwd=e)
     out = run("wigle", "-o", "up.csv", cwd=e, expect="Leaving out everything within 300 m of home")
-    rows = (e / "up.csv").read_text().splitlines()
+    rows = (e / "up.csv").read_text(encoding="utf-8").splitlines()
     if not rows[0].startswith("WigleWifi-1.4") or rows[1].split(",")[0] != "MAC" or len(rows) < 100:
         sys.exit("FAILED: the WiGLE export should have the two header lines and the sightings")
     if any(",38.300000,-78.300000," in r for r in rows):
@@ -332,7 +333,7 @@ def new_in_0_2(tmp: Path) -> None:
 
     # sightings with no location: five 0,0 fixes of a device heard nowhere else
     (e / "nofix.csv").write_text(WIGLE_HEAD + "".join(
-        f"02:EE:00:00:00:01,NoFix,[ESS],2026-11-03 09:0{i}:00,6,-70,0.000000,0.000000,0,0,WIFI\n" for i in range(5)))
+        f"02:EE:00:00:00:01,NoFix,[ESS],2026-11-03 09:0{i}:00,6,-70,0.000000,0.000000,0,0,WIFI\n" for i in range(5)), encoding="utf-8")
     run("ingest", "nofix.csv", cwd=e)
     run("forget", "--unlocated", "-n", cwd=e, expect="5 sightings; 1 device(s)")
     run("forget", "--unlocated", "-y", cwd=e, expect="Deleted 5 sightings.")
@@ -345,14 +346,14 @@ def new_in_0_2(tmp: Path) -> None:
 
 def main() -> None:
     start = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         d = Path(tmp)
         logs = d / "logs"
         logs.mkdir()
         wigle_csv(logs / "drive1.csv", start)
         btclassic_csv(logs / "btc_0001.csv", start)
         btclassic_v2_csv(logs / "btc_0002.csv", start)
-        (logs / "notes.txt").write_text("not a log")
+        (logs / "notes.txt").write_text("not a log", encoding="utf-8")
 
         run("ingest", str(logs), cwd=d, expect="networks built")
         run("ingest", str(logs), cwd=d, expect="already imported")
@@ -385,16 +386,16 @@ def main() -> None:
         new_in_0_2(d)
 
         # Checks on the outputs
-        csv = (d / "e.csv").read_text()
+        csv = (d / "e.csv").read_text(encoding="utf-8")
         if '"=HYPERLINK' in csv or ",=HYPERLINK" in csv:
             sys.exit("FAILED: a formula-looking SSID wasn't neutralised in the CSV export")
-        gj = json.loads((d / "e.geojson").read_text())
+        gj = json.loads((d / "e.geojson").read_text(encoding="utf-8"))
         if not gj.get("features"):
             sys.exit("FAILED: GeoJSON export has no features")
-        html = (d / "m.html").read_text()
+        html = (d / "m.html").read_text(encoding="utf-8")
         if "L.circle(" not in html:
             sys.exit("FAILED: --group-ssid drew no bubbles")
-        cov = (d / "m3.html").read_text()
+        cov = (d / "m3.html").read_text(encoding="utf-8")
         if "L.polygon(" not in cov or "Heard over" not in cov:
             sys.exit("FAILED: --coverage drew no coverage areas")
         if "wdUI" not in cov or "wd-panel" not in cov:

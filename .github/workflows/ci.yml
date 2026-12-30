@@ -11,16 +11,24 @@ permissions:
 
 jobs:
   python:
-    name: Lint and smoke test (Python ${{ matrix.python }}${{ matrix.deps == 'min' && ', oldest libraries' || '' }})
-    runs-on: ubuntu-latest
+    name: Smoke test (${{ matrix.os }}, Python ${{ matrix.python }}${{ matrix.deps == 'min' && ', oldest libraries' || '' }})
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest]
         python: ["3.12", "3.x"]   # oldest supported and newest release
         deps: [latest]
-        include:                  # and the oldest library versions requirements.txt allows
-          - python: "3.12"
+        include:
+          - os: ubuntu-latest     # the oldest library versions requirements.txt allows
+            python: "3.12"
             deps: min
+          - os: windows-latest    # nobody here runs these, so CI checks them
+            python: "3.x"
+            deps: latest
+          - os: macos-latest
+            python: "3.x"
+            deps: latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -28,6 +36,7 @@ jobs:
           python-version: ${{ matrix.python }}
           cache: pip
       - name: Install
+        shell: bash               # also on Windows (Git Bash), for the if below
         run: |
           if [ "${{ matrix.deps }}" = min ]; then
             pip install duckdb==1.1.0 folium==0.17.0 textual==4.0.0 ruff

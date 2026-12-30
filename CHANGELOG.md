@@ -2,11 +2,9 @@
 
 ## Unreleased
 
-- Maps: `-l camera` colours devices by the nearest known camera (within 150 m, 150 to 400 m, none within 400 m), and popups say "none within 1 km" instead of nothing once cameras are loaded. A query's categories stay in the popups whatever the layers show.
-- `wigle` marks each exported sighting rather than whole files, so CYD rows that an OUI SPY route places after an export still go out next time. `--mark-done` marks only what's located now.
-- `forget --unlocated` deletes sightings with no location (dry run with `-n`). CYD rows that an OUI SPY route imported later could still place are kept unless `--include-cyd`.
+- Windows and macOS: wildcards in paths are expanded by wd itself (PowerShell and cmd don't), output is always UTF-8 so unusual SSIDs can't stop a command, the TUI copies with `clip.exe` or `pbcopy`, and `--notify` uses Notification Center on macOS. CI now runs the smoke test on Windows and macOS too.
 
-## 0.2.0 (2026-12-29)
+## 0.2.0 (2026-12-30)
 
 ### New
 - **`wd.py drive`**: one drive in numbers (time, distance, devices per km, new devices, signature matches, followers, watch hits), `drive list` for all of them, and `-m` for a map of new versus already-seen devices. Short drives are flagged as likely bench tests.
@@ -15,8 +13,11 @@
 - **`wd.py wigle`**: writes a WiGLE CSV (1.4) of the drives not exported yet, CYD Bluetooth Classic included, with everything near `home` and your own devices left out. `--mark-done` skips what's already uploaded.
 - **`ingest --wait` / `--watch` / `--notify`**: import when the SD card is mounted (once, or every time), with a desktop notification of new devices, watch hits, followers crossing your path and unmapped camera-like devices. The README has a systemd user service for it.
 - **Tests in query files**: `-- test: DEVICE -> EXPECTED` lines, run by `wd.py save test` and in CI. The collection has 85, covering the patterns and the false positives fixed earlier.
+- **Camera map layers**: `-l camera` colours devices by the nearest known camera (within 150 m, 150 to 400 m, none within 400 m), and popups say "none within 1 km" instead of nothing once cameras are loaded. A query's categories stay in the popups whatever the layers show.
+- **`forget --unlocated`** deletes sightings with no location (dry run with `-n`). CYD rows that an OUI SPY route imported later could still place are kept unless `--include-cyd`.
 
 ### Changed
+- `wigle` marks each exported sighting rather than whole files, so CYD rows that an OUI SPY route places after an export still go out next time. `--mark-done` marks only what's located now.
 - **Followers are sorted by behaviour**: *keeps crossing your path* (worth watching), *where you start or end* (home, work, a regular stop) and *with you the whole drive* (probably yours, with a ready-made `save mine` line). The table shows each one's share of a drive in range and how often it was there at the start and end.
 - **Followers include devices carried 2+ km within one drive.** The old rule (1+ km apart between drives) compared each drive's average position, so something heard along the whole of the same commute every day looked stationary. The new `travel` field and `travel_km` column hold that distance.
 - `save import` checks queries against an up-to-date table, rebuilding first if needed, or an empty one when there's no data yet. `@surveillance` gained `known_camera_m`.

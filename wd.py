@@ -339,6 +339,13 @@ def expand(paths) -> list[Path]:
     out = []
     for raw in paths:
         p = Path(raw).expanduser()
+        if not p.exists() and any(c in str(raw) for c in "*?["):
+            # Windows shells pass wildcards through unexpanded, so expand them here
+            import glob
+            hits = sorted(glob.glob(str(p), recursive=True))
+            if hits:
+                out += expand(hits)
+                continue
         if p.is_dir():
             out += sorted(x for x in p.rglob("*") if x.is_file() and
                           x.name.lower().endswith((".csv", ".csv.gz", ".wiglecsv", ".json", ".json.gz", ".ndjson", ".zip")))
@@ -2690,10 +2697,16 @@ def notify(title: str, body: str, urgent: bool = False) -> None:
     import shutil
     import subprocess
     exe = shutil.which("notify-send")
-    if not exe:
-        print(f"\n[notification] {title}: {body}\n(install libnotify / notify-send for desktop notifications)")
+    if exe:
+        cmd = [exe, "--app-name=wd", "--urgency=" + ("critical" if urgent else "normal"), title, body]
+    elif shutil.which("osascript"):                                    # macOS
+        def q(t):
+            return '"' + t.replace("\\", "\\\\").replace('"', '\\"') + '"'
+        cmd = ["osascript", "-e", f"display notification {q(body)} with title {q(title)}"]
+    else:
+        print(f"\n[notification] {title}: {body}\n(desktop notifications need notify-send on Linux "
+              "or osascript on macOS; elsewhere they're printed like this)")
         return
-    cmd = [exe, "--app-name=wd", "--urgency=" + ("critical" if urgent else "normal"), title, body]
     try:
         subprocess.run(cmd, check=False, timeout=10)
     except (OSError, subprocess.SubprocessError) as e:
@@ -5265,7 +5278,17 @@ def cmd_sql(args):
 
 # --------------------------------------------------------------------------- main
 
+def utf8_output() -> None:
+    """Print UTF-8 whatever the console or pipe expects (Windows often expects a legacy code
+    page), so a name with an emoji in it can't stop a command."""
+    for stream in (sys.stdout, sys.stderr):
+        with contextlib.suppress(AttributeError, ValueError):
+            if (stream.encoding or "").lower().replace("-", "") != "utf8":
+                stream.reconfigure(encoding="utf-8", errors="replace")
+
+
 def main():
+    utf8_output()
     # the query list only when help is asked for: it reads the database
     qhelp = queries_help(sys.argv) if {"-h", "--help"} & set(sys.argv) else None
     ap = argparse.ArgumentParser(description=__doc__, epilog=qhelp,
