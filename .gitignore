@@ -9,7 +9,9 @@
 *.ndjson
 *.zip
 *.apk
-config.h          # CYD sketch settings: Wi-Fi passwords
+# CYD sketch settings (Wi-Fi passwords), anywhere in the tree.
+# Comments must be on their own line: git reads a trailing "# ..." as part of the pattern.
+config.h
 
 # Python / tooling
 __pycache__/

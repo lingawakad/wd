@@ -147,6 +147,48 @@ def rich_table(con, title: str, sql: str, params=None) -> Table:
     return t
 
 
+HELP_KEYS = """\
+Moving around
+  j k            down / up a row            h l        scroll left / right
+  gg G           first / last row           J K        scroll the detail pane
+  Ctrl-d Ctrl-u  half page down / up        Ctrl-f Ctrl-b  page down / up
+  1 2 3 4        Devices, Summary, Wardrives, Rayhunter tabs   (also gt gT, H L)
+
+Filtering
+  /              edit the filter words (Enter applies, Esc drops the edit)
+  @              add a saved filter, place or device query
+  Q              saved queries, with descriptions (also the Queries dropdown)
+  s              save the current filter as @NAME
+  F1             filter-word reference only
+
+Doing things
+  m              map of the filtered devices in your browser
+  M              the same, with the area each one was heard over
+  e              export the filtered devices (.geojson, .csv, .parquet)
+  y / Y          copy the selected MAC / every MAC that matches the filter
+  b              rebuild, after an ingest in another terminal
+  ?              this help                  q          quit (Esc or q closes a page)
+
+Command line (:)
+  :map [group [M]] [coverage] [coords] [layers MODE]
+                 group merges related networks into bubbles, coverage shades where each
+                 was heard, coords adds every spot heard with coordinates; layers picks what
+                 the layers show: security, type, vendor, class, tag, camera, kind, none (default:
+                 chosen for you, with a security filter when the layers aren't security)
+  :w FILE        export                     :save NAME   save the filter
+  :filter WORDS  replace the filter         :query NAME  add a query (:query off removes it)
+  :build         rebuild                    :theme NAME  e.g. catppuccin-mocha, nord
+  :q             quit
+
+Filter word examples
+  type=wifi sec=open            open Wi-Fi          ssid~Dash         name contains Dash
+  not near=home                 away from home      new               first seen on the latest drive
+  follower                      possible trackers   mine              your own devices
+  @car-devices-list             devices a saved query lists (not @NAME excludes them)
+  AA:BB:CC:DD:EE:FF             one device (same as mac=...)
+"""
+
+
 class TextScreen(ModalScreen):
     """A scrollable page of text (j/k, gg/G, Ctrl-d/u); Esc or q closes it."""
     BINDINGS = [Binding("escape,q", "dismiss", "Close")]
@@ -294,13 +336,15 @@ class WdApp(App):
         Binding("y", "yank", "Copy MAC"),
         Binding("Y", "yank_all", "Copy all MACs", show=False),
         Binding("b", "build", "Rebuild"),
-        Binding("f1", "fields", "Fields"),
+        Binding("question_mark", "help", "Help"),
+        Binding("f1", "fields", "Fields", show=False),
         Binding("q", "quit", "Quit"),
     ]
 
     def __init__(self, wd, db: str):
         super().__init__()
         self.wd, self.db = wd, db
+        self.sub_title = f"wardrive analysis {getattr(wd, '__version__', '')}".strip()
         self.con = wd.connect(db)
         self.terms: list[str] = []
         self.where = "TRUE"
@@ -339,7 +383,15 @@ class WdApp(App):
         yield Footer()
 
     def on_mount(self) -> None:
-        self.theme = getattr(self, "start_theme", THEME)
+        wanted = getattr(self, "start_theme", THEME)
+        try:
+            self.theme = wanted
+        except Exception:  # noqa: BLE001  - an older Textual without that theme
+            if wanted != THEME:
+                self.notify(f"No theme {wanted!r} in this Textual; using the default.",
+                            severity="warning", markup=False)
+            with contextlib.suppress(Exception):
+                self.theme = "textual-dark"
         self.refresh_all()      # builds the networks table first if it's missing or outdated
         self.load_query_options()
         self.query_one("#devices-table", DataTable).focus()
@@ -414,7 +466,8 @@ class WdApp(App):
         self.set_status(f"{words}  -  {shown}  -  sorted by {sort_sql} "
                         f"{'descending' if desc else 'ascending'} (click a column header to sort)")
         if not rows:
-            self.query_one("#detail-body", Static).update("No devices match.")
+            hint = self.wd.no_match_hint(self.terms)
+            self.query_one("#detail-body", Static).update(Text("No devices match." + (f"\n\n{hint}" if hint else "")))
 
     @on(DataTable.HeaderSelected, "#devices-table")
     def header_clicked(self, event: DataTable.HeaderSelected) -> None:
@@ -525,7 +578,7 @@ class WdApp(App):
     # ------------------------------------------------------------------ other tabs
     def load_summary(self) -> None:
         con = self.con
-        con.execute(f"CREATE OR REPLACE TEMP VIEW nets AS SELECT * FROM networks WHERE {self.where}")
+        self.wd.make_nets(con, self.where)
         pct = "round(100.0 * count(*) / sum(count(*)) OVER (), 1) AS pct"
         from rich.console import Group
         parts = [
@@ -647,12 +700,12 @@ class WdApp(App):
             if word in ("q", "q!", "quit", "qa", "wq", "x"):
                 self.exit()
             elif word in ("map", "m"):
-                # :map [group [METERS]] [coverage] [coords]
+                # :map [group [METERS]] [coverage] [coords] [layers MODE]
                 #   group: one bubble per access point / same SSID nearby
                 #   coverage: also shade the area each network was heard over
                 #   coords: draw every spot heard, with coordinates and OSM/DeFlock links
                 parts = rest.split()
-                group, coverage, coords = None, False, False
+                group, coverage, coords, layers = None, False, False, "auto"
                 i = 0
                 while i < len(parts):
                     w = parts[i].lower()
@@ -665,11 +718,16 @@ class WdApp(App):
                         coverage = True
                     elif w in ("coords", "xy"):
                         coords = True
+                    elif w in ("layers", "layer", "l") and i + 1 < len(parts) \
+                            and parts[i + 1].lower() in self.wd.LAYER_MODES:
+                        layers = parts[i + 1].lower()
+                        i += 1
                     else:
-                        self.notify("Usage: :map [group [METERS]] [coverage] [coords]", severity="warning")
+                        self.notify("Usage: :map [group [METERS]] [coverage] [coords] [layers "
+                                    + "|".join(self.wd.LAYER_MODES) + "]", severity="warning", markup=False)
                         return
                     i += 1
-                self.action_map(group, coverage, coords)
+                self.action_map(group, coverage, coords, layers)
             elif word in ("e", "export", "w", "write") and rest:
                 self.do_export(rest)
             elif word in ("e", "export", "w", "write"):
@@ -689,7 +747,9 @@ class WdApp(App):
                     self.clear_query()
                 else:
                     self.run_query(rest.lstrip("@"))
-            elif word in ("help", "h", "fields"):
+            elif word in ("help", "h"):
+                self.action_help()
+            elif word == "fields":
                 self.action_fields()
             elif word in ("theme",) and rest:
                 try:
@@ -714,6 +774,11 @@ class WdApp(App):
         box = self.query_one("#filter", Input)
         box.focus()
         box.cursor_position = len(box.value)
+
+    def action_help(self) -> None:
+        _, fields = self.quiet(self.wd.cmd_fields, argparse.Namespace())
+        self.push_screen(TextScreen("Help  (j k to scroll, q or Esc to close)",
+                                    HELP_KEYS + "\nAll filter words\n" + fields))
 
     def action_fields(self) -> None:
         _, out = self.quiet(self.wd.cmd_fields, argparse.Namespace())
@@ -883,11 +948,11 @@ class WdApp(App):
         self.notify(f"Saved as @{name}: {value}", markup=False)
 
     def map_args(self, group_ssid: float | None = None, coverage: bool = False,
-                 coords: bool = False) -> argparse.Namespace:
+                 coords: bool = False, layers: str = "auto") -> argparse.Namespace:
         return argparse.Namespace(limit=30000, heatmap=False, tiles="osm", attr=None, serve=False,
                                   port=8765, zones=self.zones, no_routes=False, no_ray=False,
                                   ray_level="low", group_ssid=group_ssid, coverage=coverage,
-                                  coords=coords,
+                                  coords=coords, layers=layers, terms=list(self.terms),
                                   categories=self.wd.categories_from_terms(self.con, self.terms))
 
     def action_map_coverage(self) -> None:
@@ -895,12 +960,12 @@ class WdApp(App):
         self.action_map(coverage=True)
 
     def action_map(self, group_ssid: float | None = None, coverage: bool = False,
-                   coords: bool = False) -> None:
+                   coords: bool = False, layers: str = "auto") -> None:
         if not self.wd.networks_current(self.con):
             self.notify("The networks table is still being updated; try again in a moment.")
             return
         self.set_status("Drawing the map...")
-        self.make_map(self.where, self.map_args(group_ssid, coverage, coords))
+        self.make_map(self.where, self.map_args(group_ssid, coverage, coords, layers))
 
     @work(thread=True, exclusive=True, group="map")
     def make_map(self, where: str, args: argparse.Namespace) -> None:

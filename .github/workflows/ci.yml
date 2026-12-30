@@ -11,12 +11,16 @@ permissions:
 
 jobs:
   python:
-    name: Lint and smoke test (Python ${{ matrix.python }})
+    name: Lint and smoke test (Python ${{ matrix.python }}${{ matrix.deps == 'min' && ', oldest libraries' || '' }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         python: ["3.12", "3.x"]   # oldest supported and newest release
+        deps: [latest]
+        include:                  # and the oldest library versions requirements.txt allows
+          - python: "3.12"
+            deps: min
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -24,7 +28,12 @@ jobs:
           python-version: ${{ matrix.python }}
           cache: pip
       - name: Install
-        run: pip install -r requirements.txt ruff
+        run: |
+          if [ "${{ matrix.deps }}" = min ]; then
+            pip install duckdb==1.1.0 folium==0.17.0 textual==4.0.0 ruff
+          else
+            pip install -r requirements.txt ruff
+          fi
       - name: "Ruff: real bugs only (undefined names, syntax errors, unused imports)"
         run: ruff check --select F,E9 --output-format=github .
       - name: Smoke test (made-up data, no network)

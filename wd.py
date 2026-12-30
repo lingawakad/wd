@@ -19,15 +19,20 @@ Run any subcommand with -h for its options.
 """
 from __future__ import annotations
 
+__version__ = "0.2.0"
+
 import argparse
 import ast
 import collections
+import contextlib
 import csv
+import functools
 import gzip
 import hashlib
 import html
 import io
 import json
+import math
 import os
 import re
 import shlex
@@ -36,7 +41,7 @@ import sys
 import tarfile
 import urllib.request
 import zipfile
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import duckdb
@@ -111,6 +116,10 @@ CREATE TABLE IF NOT EXISTS device_info (
     type VARCHAR, mac VARCHAR, rnd BOOLEAN, appearance INTEGER, adv_flags INTEGER, heard_by VARCHAR
 );
 CREATE TABLE IF NOT EXISTS bt_appearance (cat INTEGER, name VARCHAR);
+CREATE TABLE IF NOT EXISTS known_cameras (
+    id VARCHAR, lat DOUBLE, lon DOUBLE, kind VARCHAR, brand VARCHAR, operator VARCHAR,
+    direction VARCHAR, source VARCHAR, imported_at TIMESTAMP
+);
 CREATE TABLE IF NOT EXISTS device_svc (type VARCHAR, mac VARCHAR, svc VARCHAR, svc16 INTEGER);
 CREATE TABLE IF NOT EXISTS bt_uuid (uuid16 INTEGER, name VARCHAR);
 CREATE TABLE IF NOT EXISTS signatures (
@@ -286,6 +295,16 @@ def connect(db: str) -> duckdb.DuckDBPyConnection:
     con.execute(SCHEMA)
     # when `forget --bench` dropped a file's rows (the record stays so re-ingesting skips it)
     con.execute("ALTER TABLE files ADD COLUMN IF NOT EXISTS forgotten TIMESTAMP")
+    # when `wigle` last wrote the file's sightings out for upload (or --mark-done said it's there)
+    con.execute("ALTER TABLE files ADD COLUMN IF NOT EXISTS wigle_at TIMESTAMP")
+    # per sighting: when it went out in a WiGLE export (or --mark-done said it was already there),
+    # so rows a route locates later still go out next time
+    if "wigle_at" not in {r[0] for r in con.execute("DESCRIBE sightings").fetchall()}:
+        con.execute("ALTER TABLE sightings ADD COLUMN wigle_at TIMESTAMP")
+        # carry over 0.2.0's per-file marks, so already-exported rows don't go out twice
+        con.execute("""UPDATE sightings AS s SET wigle_at = f.wigle_at FROM files f
+                       WHERE f.file_id = s.file_id AND f.wigle_at IS NOT NULL
+                         AND s.lat IS NOT NULL AND s.lon IS NOT NULL AND NOT (s.lat = 0 AND s.lon = 0)""")
     if con.execute("SELECT count(*) FROM bt_appearance").fetchone()[0] != len(BT_APPEARANCE):
         con.execute("DELETE FROM bt_appearance")
         con.executemany("INSERT INTO bt_appearance VALUES (?, ?)", sorted(BT_APPEARANCE.items()))
@@ -335,7 +354,8 @@ def has_networks(con) -> bool:
         "SELECT 1 FROM information_schema.tables WHERE table_name = 'networks'").fetchone())
 
 
-NETWORKS_NEEDS = {"device_class", "random_addr", "tags", "sessions", "drives", "twin_with", "is_new"}  # newest build columns
+NETWORKS_NEEDS = {"device_class", "random_addr", "tags", "sessions", "drives", "twin_with", "is_new",
+                  "camera_m", "travel_km"}  # newest build columns
 
 
 def networks_current(con) -> bool:
@@ -375,7 +395,8 @@ def print_table(con, title: str, query: str, params=None):
 
 
 def print_rows(title: str, cols: list, rows: list):
-    print(f"\n== {title} ==")
+    if title:
+        print(f"\n== {title} ==")
     if not rows:
         print("  (none)")
         return
@@ -789,6 +810,9 @@ def import_ouispy(con, p: Path, digest: str, existing_fid=None) -> int:
 
 
 def cmd_ingest(args):
+    if (getattr(args, "wait", False) or getattr(args, "watch", False)) and not getattr(args, "_in_watch", False):
+        args._in_watch = True
+        return cmd_ingest_watch(args)
     con = connect(args.db)
     paths = expand(args.paths)
     if not paths:
@@ -870,8 +894,13 @@ def cmd_ingest(args):
               f"{', ' + meta['model'] if meta.get('model') else ''}]")
     locate_ray_alerts(con)
     print(f"\nImported {total:,} rows.")
+    files = con.execute("SELECT count(*) FROM files WHERE file_id >= ?", [first_new_file]).fetchone()[0]
+    args.result = {"files": files, "rows": total, "digest": None}
     if (total or not networks_current(con)) and auto_build(con, args):
-        ingest_digest(con, first_new_file)
+        args.result["digest"] = ingest_digest(con, first_new_file)
+    con.close()
+    if getattr(args, "notify", False) and not getattr(args, "_in_watch", False) and files:
+        notify_ingest(args.result)
 
 
 # --------------------------------------------------------------------------- rayhunter
@@ -1114,7 +1143,7 @@ def add_ray_layer(con, m, args) -> None:
 # --------------------------------------------------------------------------- lookups
 
 def fetch(url: str, dest: Path):
-    req = urllib.request.Request(url, headers={"User-Agent": "wd.py (wardrive analysis)"})
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
     with urllib.request.urlopen(req, timeout=60) as r:
         dest.write_bytes(r.read())
 
@@ -1409,7 +1438,7 @@ FROM networks nw LEFT JOIN t ON t.type = nw.type AND t.mac = nw.mac
 # --------------------------------------------------------------------------- update-lists
 
 LISTS = CACHE / "lists"
-UA = "wd.py (personal wardrive analysis)"
+UA = f"wd.py/{__version__} (personal wardrive analysis)"
 IEEE_FILES = [
     ("IEEE MA-L (oui.csv)", "https://standards-oui.ieee.org/oui/oui.csv", "ieee-oui.csv"),
     ("IEEE MA-M (mam.csv)", "https://standards-oui.ieee.org/oui28/mam.csv", "ieee-mam.csv"),
@@ -1729,7 +1758,8 @@ def km_between(la1, lo1, la2, lo2) -> str:
 HISTORY_SQL = """
 CREATE OR REPLACE TEMP TABLE x_drive AS
 SELECT type, mac, coalesce(session, strftime(seen_at, '%Y-%m-%d')) AS drive,
-       avg(lat) AS la, avg(lon) AS lo, min(seen_at) AS t0
+       avg(lat) AS la, avg(lon) AS lo, min(seen_at) AS t0,
+       min(lat) AS la0, max(lat) AS la1, min(lon) AS lo0, max(lon) AS lo1
 FROM sightings
 WHERE lat IS NOT NULL AND lon IS NOT NULL AND NOT (lat = 0 AND lon = 0)
   AND (acc_m IS NULL OR acc_m <= {max_acc})
@@ -1740,7 +1770,8 @@ SELECT drive FROM x_drive ORDER BY t0 DESC LIMIT 1; -- (located rows only: a ben
 
 CREATE OR REPLACE TEMP TABLE x_places AS
 SELECT type, mac, count(*) AS drives, count(DISTINCT CAST(t0 AS DATE)) AS drive_days,
-       round({spread}, 2) AS spread_km, arg_min(drive, t0) AS first_drive
+       round({spread}, 2) AS spread_km, round(max({travel}), 2) AS travel_km,
+       arg_min(drive, t0) AS first_drive
 FROM x_drive GROUP BY ALL;
 
 CREATE OR REPLACE TEMP TABLE x_hist AS            -- names and security families, oldest first
@@ -1762,7 +1793,7 @@ WHERE {pair_km} <= 0.3
 GROUP BY a.mac;
 
 CREATE OR REPLACE TABLE networks AS
-SELECT n.*, coalesce(p.drives, 0) AS drives, p.drive_days, p.spread_km,
+SELECT n.*, coalesce(p.drives, 0) AS drives, p.drive_days, p.spread_km, p.travel_km,
        (p.first_drive IS NOT NULL AND p.first_drive = (SELECT drive FROM x_latest)) AS is_new,
        CASE WHEN len(h.ssids) > 1 THEN h.ssids END AS ssid_history,
        CASE WHEN len(h.fams) > 1 THEN h.fams END AS security_history,
@@ -1778,6 +1809,7 @@ def history_sql(max_acc: float) -> str:
     return HISTORY_SQL.format(
         max_acc=float(max_acc),
         spread=km_between("min(la)", "min(lo)", "max(la)", "max(lo)"),
+        travel=km_between("la0", "lo0", "la1", "lo1"),
         sec_fam_raw=sec_family("(" + SECURITY_CASE.strip() + ")"),
         sec_fam_net=sec_family("security"),
         pair_km=km_between("a.la", "a.lo", "b.la", "b.lo"))
@@ -1801,6 +1833,7 @@ def do_build(con, max_accuracy: float, rssi_window: float) -> None:
                                  security=SECURITY_CASE, band=BAND_CASE, cod=COD_CASE))
     con.execute(TAG_SQL)
     con.execute(history_sql(max_accuracy))
+    apply_cameras(con)
     locate_ray_alerts(con)
     print_table(con, "networks built", """
         SELECT type, count(*) AS devices, count(est_lat) AS located,
@@ -1865,6 +1898,9 @@ FIELDS = {
     "near":    (None, "near", "LAT,LON,METRES or PLACE,METRES (see `save place`)"),
     "drives":  ("drives", "num", "number of drives it was on (OUI SPY sessions, or days)"),
     "spread":  ("spread_km", "num", "km between the farthest places it was seen"),
+    "travel":  ("travel_km", "num", "most km it stayed in range during one drive (moving with you)"),
+    "camera":  ("camera_m", "num", "metres to the nearest known camera (`wd.py cameras import`); "
+                                   "empty when none is within 1 km"),
 }
 ALIASES = {"appearance": "class", "name": "ssid", "security": "sec", "channel": "ch", "maker": "vendor",
            "sightings": "seen", "tags": "tag", "wardrive": "session", "company": "cid"}
@@ -1879,14 +1915,20 @@ FLAGS = {
     "wifi":    ("type = 'WIFI'", "Wi-Fi only"),
     "ble":     ("type IN ('BLE', 'BT')", "Bluetooth only"),
     "new":     ("coalesce(is_new, FALSE)", "first seen on the latest drive"),
-    "follower": (None, "on 3+ drives on 2+ days, 1+ km apart (possible tracker); not your own"),
+    "follower": (None, "on 3+ drives on 2+ days, and heard 1+ km apart or carried 2+ km within a drive "
+                       "(possible tracker); not your own"),
     "twin":    ("twin_with IS NOT NULL",
                 "a same-named Wi-Fi network with another kind of security is within 300 m"),
     "changed": ("(ssid_history IS NOT NULL OR security_history IS NOT NULL)",
                 "Wi-Fi whose SSID or kind of security changed over time"),
     "mine":    (None, "matches one of your own devices (see `save mine`)"),
+    "mapped":  (None, "a known camera (DeFlock / OpenStreetMap) is within 150 m of its estimated spot"),
+    "unmapped": (None, "no known camera within 400 m: worth checking, and mapping if it's one"),
 }
-FOLLOWER_SQL = "(drives >= 3 AND coalesce(drive_days, 0) >= 2 AND coalesce(spread_km, 0) >= 1)"
+# On 3+ drives over 2+ days, and either heard 1+ km apart between drives, or carried 2+ km with
+# you within one drive (heard along a whole commute, every time, it sits still on average).
+FOLLOWER_SQL = ("(drives >= 3 AND coalesce(drive_days, 0) >= 2 "
+                "AND (coalesce(spread_km, 0) >= 1 OR coalesce(travel_km, 0) >= 2))")
 TERM_RE = re.compile(r"^(?P<f>[a-z_.0-9]+)(?P<op>=|~)(?P<v>.*)$", re.I)
 
 
@@ -1957,26 +1999,65 @@ def latest_wardrive(con) -> str | None:
     return r[0] if r else None
 
 
+def no_match_hint(terms) -> str:
+    """Why a filter may have matched nothing: = on a name wants the whole name."""
+    for t in terms or []:
+        m = TERM_RE.match(t)
+        if m and m.group("op") == "=":
+            f = ALIASES.get(m.group("f").lower(), m.group("f").lower())
+            if f in FIELDS and FIELDS[f][1] == "text":
+                return (f"Tip: {f}= matches the whole value exactly; for part of one use "
+                        f"{f}~{m.group('v').split(',')[0]}")
+    return ""
+
+
+def did_you_mean(word: str, options) -> str:
+    """'; did you mean X?' for a close match among options, else ''."""
+    import difflib
+    close = difflib.get_close_matches(word.lower(), sorted({o.lower() for o in options}), n=2, cutoff=0.7)
+    return f"; did you mean {' or '.join(close)}?" if close else ""
+
+
+MAC_WORD = re.compile(r"(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}")
+
+
 def term_sql(con, term: str, depth: int = 0) -> str:
     low = term.lower()
     if low == "mine":
         return saved_terms_sql(con, "mine", depth)
     if low == "follower":
         return f"({FOLLOWER_SQL} AND NOT coalesce({saved_terms_sql(con, 'mine', depth)}, FALSE))"
+    if low in ("mapped", "unmapped"):
+        if con is not None and not con.execute("SELECT count(*) FROM known_cameras").fetchone()[0]:
+            raise ValueError(f"{low} needs the known cameras loaded first: wd.py cameras "
+                             "(it shows how to get them from DeFlock / OpenStreetMap)")
+        return (f"(camera_m <= {CAMERA_NEAR_M})" if low == "mapped"
+                else f"(camera_m IS NULL OR camera_m > {CAMERA_FAR_M})")
     if low in FLAGS:
         return FLAGS[low][0]
+    if MAC_WORD.fullmatch(term):                    # a bare address means mac=ADDRESS
+        term = "mac=" + term.replace("-", ":")
     m = TERM_RE.match(term)
     if not m:
-        raise ValueError(f"don't understand {term!r}")
+        raise ValueError(f"don't understand {term!r}" + (did_you_mean(term, FLAGS)
+                         or "; filter words look like field=value, field~text or a flag such as hidden"))
     f, op, v = m.group("f").lower(), m.group("op"), m.group("v")
     f = ALIASES.get(f, f)
     if f not in FIELDS:
-        raise ValueError(f"unknown field {f!r} in {term!r}")
+        raise ValueError(f"unknown field {f!r} in {term!r}" + did_you_mean(f, [*FIELDS, *ALIASES]))
     expr, kind, _ = FIELDS[f]
     vals = [x.strip() for x in v.split(",") if x.strip()]
     if not vals and kind != "near":
         raise ValueError(f"no value in {term!r}")
 
+    if kind == "enum" and f == "type" and op == "=":
+        known = {"wifi", "ble", "bt"}
+        with contextlib.suppress(duckdb.Error):     # no networks table yet: the usual three
+            known |= {t for (t,) in con.execute(
+                "SELECT DISTINCT lower(type) FROM networks WHERE type IS NOT NULL").fetchall()}
+        bad = [x for x in vals if x.lower() not in known]
+        if bad:
+            raise ValueError(f"type= takes {', '.join(sorted(known))}; not {bad[0]!r}" + did_you_mean(bad[0], known))
     if kind in ("text", "enum"):
         if op == "~":
             return "(" + " OR ".join(f"{expr} ILIKE {sql_str('%' + x + '%')}" for x in vals) + ")"
@@ -2062,7 +2143,10 @@ def query_term_sql(con, name: str) -> str:
     query lists (it needs a mac column). So `map @car-devices-list sec=open` works."""
     sql = query_by_name(con, name)
     if sql is None:
-        raise ValueError(f"no saved filter or query @{name} (see: wd.py save list, wd.py sql)")
+        names = [n for (n,) in con.execute("SELECT name FROM saved WHERE kind IN ('filter', 'query')").fetchall()]
+        raise ValueError(f"no saved filter or query @{name}" + (did_you_mean(name, [*names, *BUILTIN_QUERIES])
+                         .replace("did you mean ", "did you mean @").replace(" or ", " or @")
+                         or " (see: wd.py save list, wd.py sql)"))
     q = resolve_query(con, "@" + name).strip().rstrip(";")
     if re.sub(r"^(\s*--[^\n]*\n)*", "", q).lstrip().upper().startswith("COPY"):
         raise ValueError(f"@{name} writes a file, so it can't be a filter word")
@@ -2098,7 +2182,8 @@ def cmd_fields(args):
     print("Filter words for report, map and export (combine freely; all must match):\n")
     print("  field=value       exact (any of a,b,c)      field~text   contains")
     print("  field=lo..hi      range (lo.. or ..hi)      not WORD     negate the next word")
-    print("  @name             a saved filter            (wd.py save filter NAME WORDS...)\n")
+    print("  @name             a saved filter            (wd.py save filter NAME WORDS...)")
+    print("                    or a saved query with a mac column: the devices it lists\n")
     w = max(len(k) for k in FIELDS)
     for k, (_, kind, h) in FIELDS.items():
         al = [a for a, t in ALIASES.items() if t == k]
@@ -2125,8 +2210,199 @@ SAVE_KINDS = {
 }
 
 
+QUERY_DIR = Path(__file__).resolve().parent / "queries"
+
+
+TEST_LINE = re.compile(r"\s*--\s*test:\s*(?P<dev>.*?)\s*->\s*(?P<want>.+?)\s*$", re.I)
+
+
+def read_query_file(path: Path) -> tuple[str, list[str]]:
+    """A .sql query file: (the query, with its leading '-- description' kept, and the names it
+    replaces, from '-- replaces: old-name, other' lines; those and '-- test:' lines are dropped)."""
+    replaces, kept = [], []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        m = re.match(r"\s*--\s*replaces:\s*(.+)", line, re.I)
+        if m:
+            replaces += [n.strip().lstrip("@") for n in m.group(1).split(",") if n.strip()]
+        elif not TEST_LINE.match(line):
+            kept.append(line)
+    return "\n".join(kept).strip().rstrip(";"), replaces
+
+
+def query_tests(path: Path) -> list[tuple[int, str, str]]:
+    """(line number, device, expected) for each '-- test: DEVICE -> EXPECTED' line in a file."""
+    out = []
+    for i, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        m = TEST_LINE.match(line)
+        if m:
+            out.append((i, m.group("dev"), m.group("want")))
+    return out
+
+
+TEST_DEFAULTS = {"type": "WIFI", "n_sightings": 3, "n_days": 1, "drives": 1, "drive_days": 1,
+                 "spread_km": 0.0, "best_rssi": -70, "est_lat": 40.0, "est_lon": -75.0}
+
+
+def run_query_tests(paths: list[str] | None = None) -> tuple[int, list[str]]:
+    """Run the '-- test:' lines of .sql query files, each against an empty networks table holding
+    just that one made-up device:
+        -- test: ssid=Hotspot47FA vendor="AUMOVIO Systems, Inc." -> built-in hotspot
+        -- test: ssid=xfinitywifi -> none
+    Fields are networks columns (type defaults to WIFI; lists such as tags take a,b). The device
+    passes if its row (or, for a query without a mac column, any row) contains EXPECTED in some
+    column, case aside; `none` means it must not show up at all. Returns (passed, failures)."""
+    files: list[Path] = []
+    for p in paths or [str(QUERY_DIR)]:
+        path = Path(p).expanduser()
+        files += sorted(path.glob("*.sql")) if path.is_dir() else [path]
+    pending = {f.stem: read_query_file(f)[0] for f in files}
+    db = empty_networks_db()
+    types = {c: t for c, t, *_ in db.execute("DESCRIBE networks").fetchall()}
+    passed, failed = 0, []
+    for f in files:
+        tests = query_tests(f)
+        if not tests:
+            continue
+        sql = pending[f.stem]
+        if re.sub(r"^(\s*--[^\n]*\n)*", "", sql).lstrip().upper().startswith("COPY"):
+            failed.append(f"{f.name}: has tests, but it writes a file (COPY), so they can't run")
+            continue
+        try:
+            query = resolve_query(db, sql, (f.stem,), pending)
+        except SystemExit as e:
+            failed.append(f"{f.name}: {e}")
+            continue
+        for n, (line, dev, want) in enumerate(tests):
+            where = f"{f.name}:{line}"
+            fields = dict(TEST_DEFAULTS)
+            fields["mac"] = f"02:00:00:00:{n // 256:02X}:{n % 256:02X}"
+            try:
+                for tok in shlex.split(dev):
+                    k, sep, v = tok.partition("=")
+                    if not sep or k not in types:
+                        raise ValueError(f"{tok!r} isn't column=value"
+                                         + did_you_mean(k, types) if sep else f"{tok!r} isn't column=value")
+                    fields[k] = [x.strip() for x in v.split(",")] if types[k].endswith("[]") else v
+            except ValueError as e:
+                failed.append(f"{where}: {e}")
+                continue
+            db.execute("DELETE FROM networks")
+            cols = list(fields)
+            db.execute(f"INSERT INTO networks ({', '.join(cols)}) VALUES "
+                       f"({', '.join(f'CAST(? AS {types[c]})' for c in cols)})", [fields[c] for c in cols])
+            try:
+                cur = db.execute(query)
+            except duckdb.Error as e:
+                failed.append(f"{where}: the query failed: {str(e).splitlines()[0]}")
+                continue
+            names = [c[0].lower() for c in cur.description]
+            rows = cur.fetchall()
+            if "mac" in names:
+                rows = [r for r in rows if r[names.index("mac")] == fields["mac"]]
+            text = [" | ".join("" if v is None else str(v) for v in r) for r in rows]
+            if want.strip().lower() == "none":
+                ok = not rows
+                got = "no rows" if ok else f"got: {text[0]}"
+            else:
+                ok = any(want.strip().lower() in t.lower() for t in text)
+                got = f"got: {text[0]}" if text else "it wasn't in the result"
+            if ok:
+                passed += 1
+            else:
+                failed.append(f"{where}: {dev} -> {want}, but {got}")
+    return passed, failed
+
+
+def empty_networks_db():
+    """An in-memory database with every table, and an empty `networks` of this version's shape:
+    for checking and testing queries without anyone's data."""
+    con = connect(":memory:")
+    with contextlib.redirect_stdout(io.StringIO()):
+        do_build(con, **BUILD_DEFAULTS)
+    return con
+
+
+def query_check_db(con):
+    """Where to check a query: the database itself once its networks table is current (rebuilt
+    first if it's from an older version), else an empty one of the right shape."""
+    if networks_current(con):
+        return con
+    if con.execute("SELECT count(*) FROM sightings").fetchone()[0]:
+        require_networks(con)
+        return con
+    return empty_networks_db()
+
+
+def cmd_save_import(con, paths: list[str], dry_run: bool = False) -> None:
+    """Load .sql files as saved queries, named after the file (car-devices.sql -> @car-devices).
+    All are checked first, together (so one may use another), and nothing changes if any fails."""
+    files: list[Path] = []
+    for p in paths or [str(QUERY_DIR)]:
+        path = Path(p).expanduser()
+        if path.is_dir():
+            files += sorted(path.glob("*.sql"))
+        elif path.is_file():
+            files.append(path)
+        else:
+            sys.exit(f"No such file or folder: {p}")
+    if not files:
+        sys.exit(f"No .sql files in {', '.join(paths or [str(QUERY_DIR)])}")
+    pending, replaces = {}, {}
+    for f in files:
+        name = f.stem
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", name):
+            sys.exit(f"{f.name}: a query's name (the file name) can only have letters, digits, - and _")
+        pending[name], old = read_query_file(f)
+        for o in old:
+            replaces[o] = name
+    bad = []
+    check = query_check_db(con)
+    for name, sql in pending.items():
+        try:
+            check.execute(f"EXPLAIN {resolve_query(con, sql, (name,), pending)}")
+        except (duckdb.Error, SystemExit) as e:
+            bad.append(f"  {name}: {str(e).splitlines()[0]}")
+    if bad:
+        sys.exit("Nothing imported; these didn't check out:\n" + "\n".join(bad))
+    have = dict(con.execute("SELECT name, value FROM saved WHERE kind = 'query'").fetchall())
+    new = [n for n in pending if n not in have]
+    changed = [n for n in pending if n in have and have[n] != pending[n]]
+    gone = [o for o in replaces if o in have and o not in pending]
+    if not dry_run:                          # save first: output cut short (| head) mustn't undo it
+        con.execute("BEGIN")
+        con.executemany("INSERT OR REPLACE INTO saved VALUES ('query', ?, ?)", list(pending.items()))
+        for o in gone:
+            con.execute("DELETE FROM saved WHERE kind = 'query' AND name = ?", [o])
+        con.execute("COMMIT")
+    verb = "Would import" if dry_run else "Imported"
+    print(f"{verb} {len(pending)} queries: {len(new)} new, {len(changed)} updated, "
+          f"{len(pending) - len(new) - len(changed)} unchanged.")
+    for n in new:
+        print(f"  new      @{n}  {query_title(pending[n])}")
+    for n in changed:
+        print(f"  updated  @{n}")
+    for o in gone:
+        print(f"  {'would remove' if dry_run else 'removed'}  @{o} (replaced by @{replaces[o]})")
+    if not dry_run:
+        print("List them: wd.py sql   Run one: wd.py sql @NAME")
+
+
 def cmd_save(args):
     con = connect(args.db)
+    if args.what == "import":
+        cmd_save_import(con, [x for x in [args.name, *(args.value or [])] if x],
+                        getattr(args, "dry_run", False))
+        return
+    if args.what == "test":
+        passed, failed = run_query_tests([x for x in [args.name, *(args.value or [])] if x] or None)
+        for f in failed:
+            print(f"  FAIL {f}")
+        if not passed and not failed:
+            sys.exit("No '-- test:' lines found.")
+        print(f"{passed} passed, {len(failed)} failed.")
+        if failed:
+            sys.exit(1)
+        return
     if args.what in SAVE_KINDS:
         if not args.name or not args.value:
             usage = {"place": "LAT,LON", "query": '"SELECT ..."'}.get(args.what, "WORDS...")
@@ -2135,7 +2411,7 @@ def cmd_save(args):
         if args.what == "query":
             value = " ".join(args.value).strip().rstrip(";")
             try:
-                con.execute(f"EXPLAIN {resolve_query(con, value)}")
+                con.execute(f"EXPLAIN {resolve_query(con, value, (args.name,), {args.name: value})}")
             except duckdb.Error as e:
                 sys.exit(f"Not saved: {e}")
         elif args.what in ("filter", "watch", "mine"):
@@ -2197,22 +2473,88 @@ def check_new(con, top: int) -> int:
     return n
 
 
-def check_followers(con, top: int) -> int:
+FOLLOWER_KINDS = {   # what a follower's pattern over your drives suggests, most worth a look first
+    "crossing": "keeps crossing your path",
+    "place": "where you start or end",
+    "with_you": "with you the whole drive",
+}
+
+
+def follower_patterns(con, where: str = "TRUE") -> list[dict]:
+    """Possible followers, each with how it behaves across your drives: heard for most of each
+    drive from start to finish (yours, or a passenger's), only around where drives start or end
+    (home, work, a regular stop), or something else: crossing your path on the road, the case
+    worth watching. A drive is an OUI SPY session, or a day; only located sightings count."""
     follower = term_sql(con, "follower")
-    n = con.execute(f"SELECT count(*) FROM nets WHERE {follower}").fetchone()[0]
-    print_table(con, "Possible followers: on 3+ drives over 2+ days, 1+ km apart (your own devices "
-                     "excluded: `save mine`)", f"""
-        SELECT type, coalesce(ssid, '') AS name, mac, coalesce(vendor, bt_company, '') AS maker,
-               coalesce(device_class, security, '') AS kind, drives, drive_days AS days,
-               spread_km, CAST(first_seen AS DATE) AS first, CAST(last_seen AS DATE) AS last,
-               coalesce(array_to_string(tags, ', '), '') AS tags
-        FROM nets WHERE {follower}
-        ORDER BY drives DESC, spread_km DESC LIMIT {top}""")
-    if n:
-        print("  Your own phone, car or tag will show up here until you add it: "
-              "wd.py save mine my-phone mac=AA:BB:...\n"
-              "  Devices with rotating random addresses rarely do; fixed-address ones can.")
-    return n
+    cur = con.execute(f"""
+        WITH f AS (SELECT type, mac FROM networks WHERE {follower} AND {where}),
+        s0 AS (SELECT type, mac, seen_at, coalesce(session, strftime(seen_at, '%Y-%m-%d')) AS drive
+               FROM sightings
+               WHERE seen_at IS NOT NULL AND lat IS NOT NULL AND NOT (lat = 0 AND lon = 0)),
+        d AS (SELECT drive, min(seen_at) AS d0, max(seen_at) AS d1 FROM s0 GROUP BY drive),
+        p AS (SELECT type, mac, drive, min(seen_at) AS t0, max(seen_at) AS t1
+              FROM s0 SEMI JOIN f USING (type, mac) GROUP BY ALL),
+        q AS (SELECT p.type, p.mac,
+                     least(date_diff('second', t0, t1) / greatest(date_diff('second', d0, d1), 1), 1) AS share,
+                     date_diff('second', d0, t0) <= 300 AS at_start,
+                     date_diff('second', t1, d1) <= 300 AS at_end
+              FROM p JOIN d USING (drive))
+        SELECT n.type, coalesce(n.ssid, '') AS name, n.mac, coalesce(n.vendor, n.bt_company, '') AS maker,
+               n.drives, n.drive_days AS days, n.spread_km, n.travel_km,
+               median(q.share) AS share, count(*) FILTER (WHERE at_start) AS starts,
+               count(*) FILTER (WHERE at_end) AS ends, count(q.mac) AS on_drives,
+               coalesce(array_to_string(n.tags, ', '), '') AS tags, CAST(n.last_seen AS DATE) AS last
+        FROM networks n SEMI JOIN f USING (type, mac)
+        LEFT JOIN q USING (type, mac)
+        GROUP BY ALL""")
+    cols = [c[0] for c in cur.description]
+    out = []
+    for row in cur.fetchall():
+        r = dict(zip(cols, row))
+        k = max(r["on_drives"] or 0, 1)
+        share = r["share"] or 0.0
+        if share >= 0.5 and r["starts"] / k >= 0.6 and r["ends"] / k >= 0.6:
+            r["kind"] = "with_you"
+        elif share < 0.25 and (r["starts"] / k >= 0.6 or r["ends"] / k >= 0.6):
+            r["kind"] = "place"
+        else:
+            r["kind"] = "crossing"
+        out.append(r)
+    order = list(FOLLOWER_KINDS)
+    out.sort(key=lambda r: (order.index(r["kind"]), -(r["drives"] or 0), -(r["spread_km"] or 0)))
+    return out
+
+
+def mine_name(r: dict) -> str:
+    """A short name for `save mine`: from the device's name, else its maker, plus the address end."""
+    base = re.sub(r"[^A-Za-z0-9]+", "-", r["name"] or r["maker"] or r["type"]).strip("-").lower()[:20]
+    return f"{base or 'device'}-{r['mac'].replace(':', '')[-4:].lower()}"
+
+
+def check_followers(con, top: int) -> int:
+    rows = follower_patterns(con, "mac IN (SELECT mac FROM nets)")
+    print("\n== Possible followers: on 3+ drives over 2+ days, heard 1+ km apart or carried 2+ km "
+          "within a drive (your own devices excluded: `save mine`) ==")
+    if not rows:
+        print("  (none)")
+        return 0
+    shown = rows[:top]
+    print_rows("", ["looks like", "type", "name", "mac", "maker", "drives", "days", "spread_km",
+                    "travel_km", "heard", "at start", "at end", "tags"],
+               [[FOLLOWER_KINDS[r["kind"]], r["type"], r["name"], r["mac"], r["maker"], r["drives"],
+                 r["days"], r["spread_km"], r["travel_km"], f"{round(100 * (r['share'] or 0))}% of drive",
+                 f"{r['starts']}/{r['on_drives']}", f"{r['ends']}/{r['on_drives']}", r["tags"]]
+                for r in shown])
+    counts = collections.Counter(r["kind"] for r in rows)
+    print(f"  {counts['crossing']} keep crossing your path (worth watching), {counts['place']} sit where "
+          f"drives start or end, {counts['with_you']} ride along the whole drive.")
+    ride = [r for r in rows if r["kind"] == "with_you"]
+    if ride:
+        print("  Riding along start to finish usually means yours or a passenger's. If they're yours:")
+        for r in ride[:8]:
+            print(f"    wd.py save mine {mine_name(r)} mac={r['mac']}")
+    print("  \"heard\" is the typical share of a drive it was in range; a drive is an OUI SPY session or a day.")
+    return len(rows)
 
 
 def check_twins(con, top: int) -> int:
@@ -2278,13 +2620,26 @@ def check_watch(con, top: int) -> int:
     return sum(h[2] or 0 for h in hits)
 
 
+def make_nets(con, where: str) -> None:
+    """The filtered networks as `nets`. Filtered, it is materialised once: a filter word that runs
+    a saved query (@moving-wifi) would otherwise be re-run by every section that reads it."""
+    kind = con.execute("SELECT table_type FROM information_schema.tables "
+                       "WHERE table_catalog = 'temp' AND table_name = 'nets'").fetchone()
+    if kind:
+        con.execute(f"DROP {'VIEW' if kind[0] == 'VIEW' else 'TABLE'} temp.nets")
+    if where.strip() == "TRUE":
+        con.execute("CREATE TEMP VIEW nets AS SELECT * FROM main.networks")
+    else:
+        con.execute(f"CREATE TEMP TABLE nets AS SELECT * FROM networks WHERE {where}")
+
+
 def cmd_check(args):
     con = connect(args.db)
     require_networks(con)
     which = [t.lower() for t in (args.terms or []) if t.lower() in CHECKS]
     args.terms = [t for t in (args.terms or []) if t.lower() not in CHECKS]
     where = filter_sql(args, con)
-    con.execute(f"CREATE OR REPLACE TEMP VIEW nets AS SELECT * FROM networks WHERE {where}")
+    make_nets(con, where)
     if where != "TRUE":
         print(f"Checking only: {describe_filters(args)}")
     run = {"new": check_new, "followers": check_followers, "twins": check_twins,
@@ -2293,22 +2648,783 @@ def cmd_check(args):
         run[name](con, int(args.top))
 
 
-def ingest_digest(con, first_new_file: int) -> None:
-    """Short summary after an ingest that built: what's new, followers, watchlist hits."""
+def ingest_digest(con, first_new_file: int) -> dict:
+    """Short summary after an ingest that built: what's new, followers, watchlist hits, and
+    camera-like devices nobody has mapped. Returns the numbers, for notifications."""
     new = con.execute("SELECT count(*), count(tags), count(*) FILTER (WHERE twin_with IS NOT NULL) "
                       "FROM networks WHERE is_new").fetchone()
-    follower = term_sql(con, "follower")
-    followers = con.execute(f"SELECT count(*) FROM networks WHERE {follower}").fetchone()[0]
-    print(f"\nLatest drive ({latest_drive_label(con)}): {new[0]:,} new devices"
+    pats = follower_patterns(con)
+    crossing = sum(1 for r in pats if r["kind"] == "crossing")
+    out = {"drive": latest_drive_label(con), "new": new[0], "tagged": new[1], "twins": new[2],
+           "followers": len(pats), "crossing": crossing, "watch": [], "unmapped": None}
+    print(f"\nLatest drive ({out['drive']}): {new[0]:,} new devices"
           + (f", {new[1]:,} matching signatures" if new[1] else "")
           + (f", {new[2]:,} in possible evil twins" if new[2] else "") + ".")
-    if followers:
-        print(f"Possible followers: {followers:,}  (wd.py check followers)")
+    if pats:
+        print(f"Possible followers: {len(pats):,}, {crossing:,} of them crossing your path  "
+              "(wd.py check followers)")
     for name, value, devices, sightings, last in watch_hits(con, first_new_file - 1):
         if devices:
+            out["watch"].append((name, devices))
             print(f"Watchlist hit: {name} ({value}): {devices:,} device(s), {sightings:,} sightings, "
                   f"last {fmt(last)}")
-    print("Details: wd.py check")
+    surv = query_by_name(con, "surveillance")
+    if surv and con.execute("SELECT count(*) FROM known_cameras").fetchone()[0]:
+        try:
+            q = resolve_query(con, surv, ("surveillance",))
+            out["unmapped"] = con.execute(f"""
+                SELECT count(*) FROM networks
+                WHERE is_new AND (camera_m IS NULL OR camera_m > {CAMERA_FAR_M})
+                  AND mac IN (SELECT mac FROM ({q}\n))""").fetchone()[0]
+        except (duckdb.Error, SystemExit):
+            out["unmapped"] = None
+        if out["unmapped"]:
+            print(f"New camera-like devices with no known camera nearby: {out['unmapped']:,}  "
+                  "(wd.py report @surveillance unmapped new)")
+    print("Details: wd.py check   This drive: wd.py drive")
+    return out
+
+
+def notify(title: str, body: str, urgent: bool = False) -> None:
+    """A desktop notification (notify-send, from libnotify); printed instead when there's none."""
+    import shutil
+    import subprocess
+    exe = shutil.which("notify-send")
+    if not exe:
+        print(f"\n[notification] {title}: {body}\n(install libnotify / notify-send for desktop notifications)")
+        return
+    cmd = [exe, "--app-name=wd", "--urgency=" + ("critical" if urgent else "normal"), title, body]
+    try:
+        subprocess.run(cmd, check=False, timeout=10)
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"(notification failed: {e})")
+
+
+def notify_ingest(result: dict) -> None:
+    files, rows, d = result.get("files", 0), result.get("rows", 0), result.get("digest")
+    title = f"wd: imported {files} file{'s' if files != 1 else ''} ({rows:,} rows)"
+    lines = []
+    urgent = False
+    if d:
+        lines.append(f"{d['new']:,} new devices on {d['drive']}"
+                     + (f", {d['tagged']:,} matching signatures" if d["tagged"] else ""))
+        for name, n in d["watch"]:
+            lines.append(f"Watch {name}: {n:,} device(s)")
+            urgent = True
+        if d["crossing"]:
+            lines.append(f"{d['crossing']:,} possible follower(s) crossing your path")
+            urgent = True
+        if d["unmapped"]:
+            lines.append(f"{d['unmapped']:,} new camera-like device(s) not on DeFlock")
+    notify(title, "\n".join(lines) or "Nothing new to build.", urgent)
+
+
+def snapshot(paths: list[str]) -> frozenset:
+    """(path, size, mtime) of every log file under paths that exist now."""
+    found = []
+    for p in expand([x for x in paths if Path(x).expanduser().exists()]):
+        try:
+            st = p.stat()
+            found.append((str(p), st.st_size, int(st.st_mtime)))
+        except OSError:
+            continue
+    return frozenset(found)
+
+
+def cmd_ingest_watch(args) -> None:
+    """--wait / --watch: import when the card or folder shows up (and, with --watch, whenever
+    new or changed files appear), once the files have stopped changing."""
+    import time
+    interval = max(1.0, float(args.interval))
+    done: frozenset = frozenset()
+    print(("Watching " if args.watch else "Waiting for ") + ", ".join(args.paths)
+          + "  (Ctrl-C to stop)", flush=True)
+    last = None
+    try:
+        while True:
+            snap = snapshot(args.paths)
+            if snap and snap == last and not snap <= done:
+                print(f"\n{datetime.now():%H:%M:%S} {len(snap - done):,} new or changed file(s); importing",
+                      flush=True)
+                args.result = None
+                try:
+                    cmd_ingest(args)
+                except SystemExit as e:
+                    if e.code not in (None, 0):
+                        print(e.code if isinstance(e.code, str) else f"(stopped: {e.code})")
+                except duckdb.Error as e:
+                    print(f"Couldn't import now ({str(e).splitlines()[0]}); trying again shortly.")
+                    last = None
+                    time.sleep(interval)
+                    continue
+                if args.notify and args.result and args.result.get("files"):
+                    notify_ingest(args.result)
+                done = snap
+                if not args.watch:
+                    return
+                print("Watching again...", flush=True)
+            last = snap
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        print("\nStopped.")
+
+
+# --------------------------------------------------------------------------- home
+
+def cmd_home(args, sub) -> None:
+    """Bare `wd.py`: one line per command, then a short status of the database."""
+    print(f"wd.py {__version__} - local analysis for wardriving logs.  wd.py -h for everything, "
+          "wd.py COMMAND -h for one.\n\nCommands:")
+    acts = [a for a in sub._choices_actions]
+    w = max(len(a.dest) for a in acts)
+    for a in acts:
+        print(f"  {a.dest.ljust(w)}  {a.help}")
+    print()
+    if not Path(args.db).exists():
+        print(f"No database yet ({args.db}). Start with:  wd.py ingest <files or folder>")
+        return
+    try:
+        con = duckdb.connect(args.db, read_only=True)
+    except duckdb.Error:
+        print(f"Status: {args.db} is open in another program (the TUI?), so it can't be read now.")
+        return
+    try:
+        home_status(con, args.db)
+    except duckdb.Error:
+        print(f"Status: nothing built yet in {args.db}. Run:  wd.py ingest <files or folder>")
+
+
+def home_status(con, db: str) -> None:
+    files, sightings = con.execute("SELECT (SELECT count(*) FROM files WHERE forgotten IS NULL), "
+                                   "(SELECT count(*) FROM sightings)").fetchone()
+    by_type = con.execute("SELECT type, count(*) FROM networks GROUP BY 1 ORDER BY 2 DESC").fetchall()
+    if not by_type:
+        print(f"Status: {files:,} files loaded but no devices built yet. Run:  wd.py build")
+        return
+    names = {"WIFI": "Wi-Fi", "BLE": "BLE", "BT": "Bluetooth Classic"}
+    print(f"Status ({db}):")
+    print(f"  Devices    {sum(n for _, n in by_type):,}  ("
+          + ", ".join(f"{names.get(t, t)} {n:,}" for t, n in by_type)
+          + f") from {sightings:,} sightings in {files:,} files")
+    drives = con.execute("""
+        SELECT count(DISTINCT coalesce(session, strftime(seen_at, '%Y-%m-%d'))),
+               CAST(min(seen_at) AS DATE), CAST(max(seen_at) AS DATE)
+        FROM sightings WHERE seen_at IS NOT NULL AND lat IS NOT NULL AND NOT (lat = 0 AND lon = 0)""").fetchone()
+    if drives[0]:
+        print(f"  Drives     {drives[0]:,}, {drives[1]} to {drives[2]}")
+    new = con.execute("SELECT count(*), count(tags) FROM networks WHERE is_new").fetchone()
+    print(f"  Latest     {latest_drive_label(con)}: {new[0]:,} new devices"
+          + (f", {new[1]:,} matching signatures" if new[1] else ""))
+    pats = follower_patterns(con)
+    followers = len(pats)
+    crossing = sum(1 for r in pats if r["kind"] == "crossing")
+    mine = con.execute(f"SELECT count(*) FROM networks WHERE {term_sql(con, 'mine')}").fetchone()[0] \
+        if con.execute("SELECT count(*) FROM saved WHERE kind = 'mine'").fetchone()[0] else 0
+    print(f"  Followers  {followers:,} possible" + (f", {crossing:,} crossing your path" if crossing else "")
+          + ("  (wd.py check followers)" if followers else "")
+          + (f"; {mine:,} of your own devices left out" if mine else "; mark your own with: wd.py save mine"))
+    saved = dict(con.execute("SELECT kind, count(*) FROM saved WHERE kind <> 'setting' GROUP BY 1").fetchall())
+    if saved:
+        label = {"filter": ("filter", "filters"), "place": ("place", "places"), "query": ("query", "queries"),
+                 "watch": ("watch", "watches"), "mine": ("of your devices", "of your devices")}
+        print("  Saved      " + ", ".join(f"{n:,} {label.get(k, (k, k))[n != 1]}" for k, n in sorted(saved.items())))
+    latest = con.execute("""
+        SELECT min(file_id) FROM sightings WHERE coalesce(session, strftime(seen_at, '%Y-%m-%d')) = (
+            SELECT coalesce(session, strftime(seen_at, '%Y-%m-%d')) FROM sightings
+            WHERE seen_at IS NOT NULL AND lat IS NOT NULL AND NOT (lat = 0 AND lon = 0)
+            ORDER BY seen_at DESC LIMIT 1)""").fetchone()[0]
+    for name, value, devices, n_sight, last in watch_hits(con, latest - 1 if latest else None):
+        if devices:
+            print(f"  Watch      {name} ({value}): {devices:,} device(s) on the latest drive, last {fmt(last)}")
+    cams = con.execute("SELECT count(*) FROM known_cameras").fetchone()[0]
+    if cams:
+        near = con.execute(f"SELECT count(*) FROM networks WHERE camera_m <= {CAMERA_NEAR_M}").fetchone()[0]
+        print(f"  Cameras    {cams:,} known (DeFlock / OSM); {near:,} of your devices within {CAMERA_NEAR_M} m of one")
+    if not saved.get("query") and QUERY_DIR.is_dir():
+        print("  Queries    none saved yet; load the collection (cars, surveillance, smart home...): "
+              "wd.py save import")
+    print("\nNext: wd.py drive (the latest drive), wd.py check, wd.py changes, wd.py map -s, wd.py tui")
+
+
+# --------------------------------------------------------------------------- WiGLE export
+# WiGLE takes Wi-Fi, Bluetooth Classic, Bluetooth LE and cell towers in its CSV format; this
+# writes the first three (nothing here logs cells), in the 1.4 layout WiGLE documents, one row
+# per located sighting. Each sighting is marked once written, so the next run only has new ones.
+
+WIGLE_HEADER = ["MAC", "SSID", "AuthMode", "FirstSeen", "Channel", "RSSI", "CurrentLatitude",
+                "CurrentLongitude", "AltitudeMeters", "AccuracyMeters", "Type"]
+WIGLE_SOURCES = {"all": None, "cyd": "btclassic", "oui-spy": "oui-spy", "wigle": "wigle"}
+
+
+def cmd_wigle(args):
+    con = connect(args.db)
+    src = WIGLE_SOURCES[args.source]
+    conds = ["s.seen_at IS NOT NULL AND s.lat IS NOT NULL AND s.lon IS NOT NULL",
+             "NOT (s.lat = 0 AND s.lon = 0)", "s.type IN ('WIFI', 'BLE', 'BT')", "f.forgotten IS NULL"]
+    if src:
+        conds.append(f"s.source = {sql_str(src)}")
+    if args.drive:
+        drives = drive_table(con)
+        if not drives:
+            sys.exit("No located drives yet.")
+        d = pick_drive(drives, args.drive)
+        conds.append(f"coalesce(s.session, strftime(s.seen_at, '%Y-%m-%d')) = {sql_str(d['drive'])}")
+        print(f"Drive #{d['n']}: {d['drive']}")
+    elif not args.all:
+        conds.append("s.wigle_at IS NULL")
+    if args.mark_done:
+        # only what's located now: rows a route places later still count as not uploaded
+        before = (f" AND f.imported_at < TIMESTAMP {sql_str(args.mark_done)}"
+                  if args.mark_done != "all" else "")
+        n = con.execute(f"""
+            UPDATE sightings AS s SET wigle_at = now() FROM files f
+            WHERE f.file_id = s.file_id AND s.wigle_at IS NULL AND f.forgotten IS NULL
+              AND s.lat IS NOT NULL AND s.lon IS NOT NULL AND NOT (s.lat = 0 AND s.lon = 0){before}
+            """).fetchone()[0]
+        print(f"Marked {n:,} located sightings as already on WiGLE; `wd.py wigle` will skip them. "
+              "Ones that get a location later (CYD rows placed on a route) still go out.")
+        return
+    # privacy: leave out spots near saved places (home by default) and your own devices
+    zones = []
+    for z in (args.exclude or (["home"] if saved_get(con, "place", "home") else [])):
+        if z.lower() == "none":
+            zones = []
+            break
+        parts = [x.strip() for x in z.split(",")]
+        named = not re.fullmatch(r"-?\d+(\.\d+)?", parts[0])
+        has_radius = len(parts) == (2 if named else 3)
+        try:
+            la, lo, m = parse_near(con, parts)
+        except ValueError as e:
+            sys.exit(f"--exclude {z}: {e}")
+        if not has_radius:
+            place = saved_get(con, "place", parts[0]) if named else None
+            m = float(place.split(",")[2]) if place and len(place.split(",")) == 3 else 300.0
+        zones.append((z, la, lo, m))
+    for z, la, lo, m in zones:
+        conds.append(f"NOT ({1000} * {km_between(str(la), str(lo), 's.lat', 's.lon')} <= {m})")
+    mine_n = con.execute("SELECT count(*) FROM saved WHERE kind = 'mine'").fetchone()[0]
+    if mine_n and not args.keep_mine and has_networks(con):
+        mine = saved_terms_sql(con, "mine", 0)
+        conds.append(f"(s.type || '|' || s.mac) NOT IN (SELECT type || '|' || mac FROM networks WHERE {mine})")
+    where = " AND ".join(conds)
+    rows = con.execute(f"""
+        SELECT DISTINCT s.mac, coalesce(s.ssid, '') AS ssid,
+               CASE WHEN s.type = 'BT' AND coalesce(s.auth_mode, '') IN ('', 'Classic [BT]') THEN 'Misc [BT]'
+                    ELSE coalesce(nullif(s.auth_mode, ''), CASE s.type WHEN 'BLE' THEN 'Misc [LE]'
+                                                                     WHEN 'BT' THEN 'Misc [BT]' ELSE '[ESS]' END)
+               END AS auth,
+               strftime(s.seen_at, '%Y-%m-%d %H:%M:%S') AS seen, coalesce(s.channel, 0) AS ch,
+               coalesce(s.rssi, -100) AS rssi, round(s.lat, 7) AS lat, round(s.lon, 7) AS lon,
+               coalesce(s.alt_m, 0) AS alt, coalesce(s.acc_m, 10) AS acc, s.type
+        FROM sightings s JOIN files f USING (file_id)
+        WHERE {where}
+        ORDER BY seen""").fetchall()
+    files = [r[0] for r in con.execute(f"""
+        SELECT DISTINCT s.file_id FROM sightings s JOIN files f USING (file_id) WHERE {where}""").fetchall()]
+    by_type = collections.Counter(r[10] for r in rows)
+    kept = ", ".join(f"{n:,} {t}" for t, n in by_type.most_common()) or "nothing"
+    print(f"{len(rows):,} sightings from {len(files)} file(s): {kept}.")
+    for z, la, lo, m in zones:
+        print(f"  Leaving out everything within {m:g} m of {z.split(',')[0]}.")
+    if mine_n and not args.keep_mine:
+        print(f"  Leaving out your own devices ({mine_n} `save mine` entries).")
+    if not zones and not args.exclude:
+        print("  Tip: save your home (wd.py save place home LAT,LON) and it's left out automatically.")
+    if not rows:
+        if not args.all and not args.drive:
+            print("Nothing new since the last export. Everything again: wd.py wigle --all")
+        return
+    if args.dry_run:
+        print("(dry run: nothing written)")
+        return
+    out = Path(args.output or f"wd-wigle-{datetime.now():%Y%m%d-%H%M}.csv")
+    with open(out, "w", encoding="utf-8", newline="") as f:
+        f.write(f"WigleWifi-1.4,appRelease=wd-{__version__},model=wd.py,release={__version__},"
+                "device=wd,display=,board=,brand=wd\n")
+        w = csv.writer(f, lineterminator="\n")             # one line ending throughout, like WiGLE's app
+        w.writerow(WIGLE_HEADER)
+        w.writerows(rows)
+    if not args.all:
+        con.execute(f"UPDATE sightings AS s SET wigle_at = now() FROM files f "
+                    f"WHERE f.file_id = s.file_id AND {where}")
+        con.execute(f"UPDATE files SET wigle_at = now() WHERE file_id IN ({', '.join(map(str, files))})")
+    print(f"Wrote {out}. Upload it at https://wigle.net/uploads"
+          + ("" if args.all else "; those sightings are now marked as exported."))
+
+
+# --------------------------------------------------------------------------- drives
+
+DRIVE_KEY = "coalesce(session, strftime(seen_at, '%Y-%m-%d'))"
+GOOD_FIX = "lat IS NOT NULL AND lon IS NOT NULL AND NOT (lat = 0 AND lon = 0)"
+
+
+def drive_table(con) -> list[dict]:
+    """Every drive, oldest first: number, key (an OUI SPY session, or a day), start, end,
+    distance (km along the fixes, skipping jumps faster than 250 km/h), devices, new devices."""
+    con.execute(f"""
+        CREATE OR REPLACE TEMP TABLE d_fix AS
+        SELECT DISTINCT {DRIVE_KEY} AS drive, seen_at, round(lat, 5) AS lat, round(lon, 5) AS lon
+        FROM sightings WHERE seen_at IS NOT NULL AND {GOOD_FIX}""")
+    cur = con.execute(f"""
+        WITH g AS (SELECT drive, seen_at, lat, lon,
+                          lag(lat) OVER w AS pla, lag(lon) OVER w AS plo, lag(seen_at) OVER w AS pt
+                   FROM d_fix WINDOW w AS (PARTITION BY drive ORDER BY seen_at, lat, lon)),
+        h AS (SELECT drive, {km_between("pla", "plo", "lat", "lon")} AS km,
+                     date_diff('second', pt, seen_at) AS dt
+              FROM g WHERE pla IS NOT NULL),
+        dist AS (SELECT drive, coalesce(sum(km) FILTER (WHERE (dt > 0 AND km / dt * 3600 < 250)
+                                                       OR (dt = 0 AND km < 0.03)), 0) AS km
+                 FROM h GROUP BY drive),
+        span AS (SELECT drive, min(seen_at) AS t0, max(seen_at) AS t1 FROM d_fix GROUP BY drive),
+        dev AS (SELECT {DRIVE_KEY} AS drive, count(DISTINCT type || mac) AS devices,
+                       count(DISTINCT file_id) AS files
+                FROM sightings WHERE seen_at IS NOT NULL GROUP BY 1),
+        firsts AS (SELECT type, mac, arg_min({DRIVE_KEY}, seen_at) AS drive
+                   FROM sightings WHERE seen_at IS NOT NULL AND {GOOD_FIX} GROUP BY type, mac),
+        new AS (SELECT drive, count(*) AS new FROM firsts GROUP BY drive)
+        SELECT row_number() OVER (ORDER BY span.t0) AS n, span.drive, span.t0, span.t1,
+               round(coalesce(dist.km, 0), 1) AS km, coalesce(dev.devices, 0) AS devices,
+               coalesce(new.new, 0) AS new, coalesce(dev.files, 0) AS files
+        FROM span LEFT JOIN dist USING (drive) LEFT JOIN dev USING (drive) LEFT JOIN new USING (drive)
+        ORDER BY span.t0""")
+    cols = [c[0] for c in cur.description]
+    return [dict(zip(cols, r)) for r in cur.fetchall()]
+
+
+def looks_like_bench(d: dict) -> bool:
+    return d["km"] < 0.5 or d["devices"] < 10
+
+
+def fmt_duration(t0, t1) -> str:
+    mins = int(round((t1 - t0).total_seconds() / 60)) if t0 and t1 else 0
+    return f"{mins // 60} h {mins % 60:02d} min" if mins >= 60 else f"{mins} min"
+
+
+def pick_drive(drives: list[dict], which: str) -> dict:
+    """'latest', 'previous', a number from `wd.py drive list` (negative counts back from the
+    latest), an OUI SPY session ID, or a date."""
+    w = which.strip().lower()
+    if w in ("latest", "last"):
+        return drives[-1]
+    if w in ("previous", "prev"):
+        if len(drives) < 2:
+            sys.exit("There's only one drive.")
+        return drives[-2]
+    if re.fullmatch(r"-?\d+", w):
+        i = int(w)
+        if 1 <= i <= len(drives):
+            return drives[i - 1]
+        if -len(drives) <= i <= -1:
+            return drives[i]
+        sys.exit(f"No drive {which}: there are {len(drives)} (wd.py drive list)")
+    hits = [d for d in drives if d["drive"].lower() == w or d["drive"].lower().startswith(w)
+            or (d["t0"] and str(d["t0"].date()) == w)]
+    if len(hits) == 1:
+        return hits[0]
+    if not hits:
+        sys.exit(f"No drive matches {which!r}. List them: wd.py drive list")
+    sys.exit(f"{which!r} matches {len(hits)} drives (" + ", ".join(f"#{d['n']}" for d in hits[:8])
+             + "); give the number from: wd.py drive list")
+
+
+def cmd_drive(args):
+    con = connect(args.db)
+    require_networks(con)
+    drives = drive_table(con)
+    if not drives:
+        sys.exit("No located drives yet.")
+    if (args.which or "").lower() == "list":
+        top = int(args.top)
+        shown = drives[-top:]
+        print_rows(f"Drives (latest {len(shown)} of {len(drives)}; wd.py drive NUMBER for one)",
+                   ["#", "drive", "date", "start", "length", "km", "devices", "new", "per km", "note"],
+                   [[d["n"], d["drive"], str(d["t0"].date()), d["t0"].strftime("%H:%M"),
+                     fmt_duration(d["t0"], d["t1"]), d["km"], d["devices"], d["new"],
+                     round(d["devices"] / d["km"]) if d["km"] >= 0.5 else None,
+                     "bench test?" if looks_like_bench(d) else ""] for d in shown])
+        bench = [d for d in drives if looks_like_bench(d)]
+        if bench:
+            print(f"\n{len(bench)} look like bench tests (under 0.5 km or 10 devices). To drop them: "
+                  "wd.py forget --bench  (shows what it would remove first)")
+        return
+    d = pick_drive(drives, args.which or "latest")
+    key = sql_str(d["drive"])
+    in_drive = (f"(type || '|' || mac) IN (SELECT type || '|' || mac FROM sightings "     # one key: DuckDB 1.1
+                f"WHERE {DRIVE_KEY} = {key})")
+    by_type = con.execute(f"""
+        SELECT type, count(DISTINCT mac) FROM sightings WHERE {DRIVE_KEY} = {key} GROUP BY 1 ORDER BY 2 DESC
+        """).fetchall()
+    names = {"WIFI": "Wi-Fi", "BLE": "BLE", "BT": "Bluetooth Classic"}
+    print(f"Drive #{d['n']} of {len(drives)}: {d['drive']}")
+    print(f"  When      {d['t0']:%Y-%m-%d %H:%M} to {d['t1']:%H:%M} ({fmt_duration(d['t0'], d['t1'])})")
+    hours = (d["t1"] - d["t0"]).total_seconds() / 3600 if d["t0"] and d["t1"] else 0
+    print(f"  Distance  {d['km']:g} km" + (f", averaging {d['km'] / hours:.0f} km/h" if hours > 0.05 else ""))
+    print(f"  Devices   {d['devices']:,} (" + ", ".join(f"{names.get(t, t)} {n:,}" for t, n in by_type) + ")"
+          + (f", {d['devices'] / d['km']:.0f} per km" if d["km"] >= 0.5 else ""))
+    print(f"  New       {d['new']:,} first heard on this drive")
+    files = [r[0] for r in con.execute(f"""
+        SELECT DISTINCT f.path FROM files f JOIN sightings s USING (file_id)
+        WHERE {DRIVE_KEY.replace('session', 's.session').replace('seen_at', 's.seen_at')} = {key}
+        ORDER BY 1""").fetchall()]
+    print(f"  Files     {len(files)}: " + ", ".join(Path(f).name for f in files[:4])
+          + (f" and {len(files) - 4} more" if len(files) > 4 else ""))
+    if looks_like_bench(d):
+        print("  Note      looks like a bench test (under 0.5 km or 10 devices); "
+              "wd.py forget --bench can remove it")
+    tagged = con.execute(f"""
+        SELECT coalesce(ssid, '') AS name, mac, coalesce(vendor, bt_company, '') AS maker,
+               array_to_string(tags, ', ') AS tags, camera_m
+        FROM networks WHERE tags IS NOT NULL AND {in_drive}
+        ORDER BY best_rssi DESC NULLS LAST LIMIT {int(args.top)}""").fetchall()
+    if tagged:
+        cams = con.execute("SELECT count(*) FROM known_cameras").fetchone()[0]
+        print_rows("Signature matches on this drive", ["name", "mac", "maker", "tags"]
+                   + (["known camera"] if cams else []),
+                   [[n, m, mk, t] + ([f"{c:.0f} m" if c is not None else "none within 1 km"] if cams else [])
+                    for n, m, mk, t, c in tagged])
+    pats = [r for r in follower_patterns(con, in_drive)]
+    if pats:
+        k = collections.Counter(r["kind"] for r in pats)
+        print(f"\nPossible followers on this drive: {len(pats)} ({k['crossing']} crossing your path, "
+              f"{k['place']} where you start or end, {k['with_you']} riding along). wd.py check followers")
+    hits = [h for h in watch_hits(con) if h[2]]
+    for name, value, *_ in hits:
+        n = con.execute(f"SELECT count(*) FROM networks WHERE {terms_sql(con, shlex.split(value))} "
+                        f"AND {in_drive}").fetchone()[0]
+        if n:
+            print(f"Watch {name} ({value}): {n} device(s) on this drive")
+    if args.map is not None:
+        firsts = {(t, m) for t, m in con.execute(f"""
+            SELECT type, mac FROM sightings WHERE seen_at IS NOT NULL AND {GOOD_FIX}
+            GROUP BY type, mac HAVING arg_min({DRIVE_KEY}, seen_at) = {key}""").fetchall()}
+        rows = con.execute(f"SELECT type, mac FROM networks WHERE {in_drive}").fetchall()
+        args.categories = {(t, m): ("new on this drive" if (t, m) in firsts else "seen before")
+                           for t, m in rows}
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "-", d["drive"]).strip("-")
+        write_map(con, in_drive, args.map or f"map-drive-{slug}.html", args)
+
+
+# --------------------------------------------------------------------------- changes
+
+CHANGE_KINDS = {"appeared": "appeared", "gone": "gone", "security": "security changed",
+                "renamed": "renamed"}
+
+
+def when_spec(v: str, ref: datetime) -> datetime:
+    """'2026-12-01', or a span back from ref: '30d', '2w', '3m', '1y'."""
+    v = v.strip().lower()
+    m = re.fullmatch(r"(\d+)\s*([dwmy])", v)
+    if m:
+        days = int(m.group(1)) * {"d": 1, "w": 7, "m": 30, "y": 365}[m.group(2)]
+        return ref - timedelta(days=days)
+    try:
+        return datetime.fromisoformat(v)
+    except ValueError:
+        sys.exit(f"Not a date or a span: {v!r} (use 2026-12-01, or 30d, 2w, 3m, 1y back from the latest drive)")
+
+
+def find_changes(con, where: str, since: datetime, until: datetime) -> dict:
+    """Devices that appeared, went missing, changed security or name between before `since` and
+    since..until, only where you drove in both periods: appeared means you'd passed its spot on 2+
+    earlier drives without hearing it; gone means it was on 2+ earlier drives and you've passed its
+    spot on 2+ recent drives without hearing it."""
+    lat0 = con.execute("SELECT avg(lat) FROM sightings WHERE lat IS NOT NULL AND NOT (lat = 0 AND lon = 0)"
+                       ).fetchone()[0] or 0
+    dy = 0.00225                                            # ~250 m cells
+    dx = dy / max(math.cos(math.radians(lat0)), 0.1)
+    fam = sec_family("(" + SECURITY_CASE.strip() + ")")
+    con.execute(f"""
+        CREATE OR REPLACE TEMP TABLE c_s AS
+        SELECT a.type, a.mac, nullif(trim(a.ssid), '') AS ssid, {fam} AS fam,
+               coalesce(a.session, strftime(a.seen_at, '%Y-%m-%d')) AS drive,
+               CASE WHEN a.seen_at >= TIMESTAMP '{since:%Y-%m-%d %H:%M:%S}' THEN 'r' ELSE 'e' END AS period,
+               CAST(floor(a.lat / {dy}) AS BIGINT) AS cy, CAST(floor(a.lon / {dx}) AS BIGINT) AS cx
+        FROM sightings a
+        WHERE a.seen_at IS NOT NULL AND a.seen_at <= TIMESTAMP '{until:%Y-%m-%d %H:%M:%S}'
+          AND a.lat IS NOT NULL AND NOT (a.lat = 0 AND a.lon = 0)""")
+    con.execute("""
+        CREATE OR REPLACE TEMP TABLE c_cov AS
+        SELECT cy, cx, count(DISTINCT drive) FILTER (WHERE period = 'e') AS e_drives,
+               count(DISTINCT drive) FILTER (WHERE period = 'r') AS r_drives
+        FROM c_s GROUP BY cy, cx""")
+    con.execute("""
+        CREATE OR REPLACE TEMP TABLE c_dev AS
+        SELECT type, mac,
+               count(DISTINCT drive) FILTER (WHERE period = 'e') AS e_drives,
+               count(DISTINCT drive) FILTER (WHERE period = 'r') AS r_drives,
+               mode(fam) FILTER (WHERE period = 'e') AS e_fam, mode(fam) FILTER (WHERE period = 'r') AS r_fam,
+               mode(ssid) FILTER (WHERE period = 'e') AS e_ssid, mode(ssid) FILTER (WHERE period = 'r') AS r_ssid
+        FROM c_s GROUP BY type, mac""")
+    con.execute(f"""
+        CREATE OR REPLACE TEMP TABLE c_changes AS
+        WITH n AS (SELECT n.*, CAST(floor(est_lat / {dy}) AS BIGINT) AS cy, CAST(floor(est_lon / {dx}) AS BIGINT) AS cx
+                   FROM networks n WHERE est_lat IS NOT NULL AND {where})
+        SELECT n.type, n.mac, coalesce(n.ssid, '') AS name, coalesce(n.vendor, n.bt_company, '') AS maker,
+               n.security, n.best_rssi, n.tags, n.first_seen, n.last_seen, d.e_drives, d.r_drives,
+               d.e_fam, d.r_fam, d.e_ssid, d.r_ssid, c.e_drives AS spot_e, c.r_drives AS spot_r,
+               CASE WHEN d.e_drives = 0 AND d.r_drives > 0 AND c.e_drives >= 2 THEN 'appeared'
+                    WHEN d.e_drives >= 2 AND d.r_drives = 0 AND c.r_drives >= 2 THEN 'gone'
+                    WHEN n.type = 'WIFI' AND d.e_fam IS NOT NULL AND d.r_fam IS NOT NULL
+                         AND d.e_fam <> d.r_fam THEN 'security'
+                    WHEN d.e_ssid IS NOT NULL AND d.r_ssid IS NOT NULL AND d.e_ssid <> d.r_ssid THEN 'renamed'
+               END AS change
+        FROM n JOIN c_dev d USING (type, mac)
+        JOIN (SELECT n.type, n.mac, max(v.e_drives) AS e_drives, max(v.r_drives) AS r_drives
+              FROM n JOIN c_cov v ON v.cy BETWEEN n.cy - 1 AND n.cy + 1 AND v.cx BETWEEN n.cx - 1 AND n.cx + 1
+              GROUP BY n.type, n.mac) c USING (type, mac)""")
+    con.execute("DELETE FROM c_changes WHERE change IS NULL")
+    counts = dict(con.execute("SELECT change, count(*) FROM c_changes GROUP BY 1").fetchall())
+    both = con.execute("SELECT count(*) FROM c_cov WHERE e_drives > 0 AND r_drives > 0").fetchone()[0]
+    return {"counts": counts, "shared_cells": both}
+
+
+def cmd_changes(args):
+    con = connect(args.db)
+    require_networks(con)
+    ref = con.execute("SELECT max(seen_at) FROM sightings WHERE lat IS NOT NULL").fetchone()[0]
+    if ref is None:
+        sys.exit("No located sightings yet.")
+    until = when_spec(args.window_to, ref) if args.window_to else ref
+    if args.window_to and re.fullmatch(r"\d{4}-\d{2}-\d{2}", args.window_to.strip()):
+        until += timedelta(days=1) - timedelta(seconds=1)      # a date means the whole day
+    since = (when_spec(args.window_from, until) if args.window_from
+             else until - timedelta(days=int(args.days)))
+    where = filter_sql(args, con)
+    early = con.execute(f"SELECT count(*) FROM sightings WHERE seen_at < TIMESTAMP '{since:%Y-%m-%d %H:%M:%S}' "
+                        "AND lat IS NOT NULL").fetchone()[0]
+    print(f"Comparing {since:%Y-%m-%d} to {until:%Y-%m-%d} with everything before, on roads you drove "
+          "in both" + (f"; only: {describe_filters(args)}" if where != "TRUE" else "") + ".")
+    if not early:
+        sys.exit(f"Nothing earlier than {since:%Y-%m-%d} to compare with. Try a shorter window: "
+                 "wd.py changes --days 7  (or --from 2026-12-01)")
+    res = find_changes(con, where, since, until)
+    if not res["shared_cells"]:
+        print("  You haven't driven the same roads in both periods, so there's nothing to compare.")
+        return
+    top = int(args.top)
+    cols = ("type, name, mac, maker, coalesce(security, '') AS security, best_rssi AS rssi, "
+            "coalesce(array_to_string(tags, ', '), '') AS tags")
+    print_table(con, f"Appeared: new where you'd driven by 2+ times before (top {top})", f"""
+        SELECT {cols}, r_drives AS drives_since, CAST(first_seen AS DATE) AS first
+        FROM c_changes WHERE change = 'appeared'
+        ORDER BY tags IS NULL, best_rssi DESC NULLS LAST LIMIT {top}""")
+    print_table(con, f"Gone: on 2+ earlier drives, not heard on 2+ recent drives past the spot (top {top})", f"""
+        SELECT {cols}, e_drives AS drives_before, CAST(last_seen AS DATE) AS last
+        FROM c_changes WHERE change = 'gone'
+        ORDER BY tags IS NULL, e_drives DESC, best_rssi DESC NULLS LAST LIMIT {top}""")
+    print_table(con, "Security changed", f"""
+        SELECT type, name, mac, maker, e_fam AS before, r_fam AS now, CAST(last_seen AS DATE) AS last
+        FROM c_changes WHERE change = 'security'
+        ORDER BY r_fam = 'open' DESC, last_seen DESC LIMIT {top}""")
+    print_table(con, "Renamed", f"""
+        SELECT type, mac, maker, e_ssid AS before, r_ssid AS now, CAST(last_seen AS DATE) AS last
+        FROM c_changes WHERE change = 'renamed' ORDER BY last_seen DESC LIMIT {top}""")
+    c = res["counts"]
+    print(f"\n{c.get('appeared', 0):,} appeared, {c.get('gone', 0):,} gone, {c.get('security', 0):,} changed "
+          f"security, {c.get('renamed', 0):,} renamed.")
+    if args.map is not None and sum(c.values()):
+        cats = {(t, m): CHANGE_KINDS[k] for t, m, k in
+                con.execute("SELECT type, mac, change FROM c_changes").fetchall()}
+        args.categories = cats
+        con.execute("CREATE OR REPLACE TEMP TABLE c_keys AS SELECT type, mac FROM c_changes")
+        write_map(con, "(type || '|' || mac) IN (SELECT type || '|' || mac FROM c_keys)",
+                  args.map or f"map-changes-{since:%Y%m%d}.html", args)
+
+
+# --------------------------------------------------------------------------- known cameras
+# Cameras other people have mapped (DeFlock writes ALPRs to OpenStreetMap as
+# man_made=surveillance + surveillance:type=ALPR), loaded from a file you export yourself, so a
+# camera-like device can be checked against them: mapped already, or worth reporting.
+
+CAMERA_NEAR_M = 150    # "mapped": a known camera within this of the device's estimated spot
+CAMERA_FAR_M = 400     # "unmapped": none within this (in between, the estimate can't tell)
+
+OVERPASS_QUERY = """[out:json][timeout:90];
+nwr["surveillance:type"~"^ALPR$",i]({s},{w},{n},{e});
+out center;"""
+
+
+def camera_rows_from(path: Path) -> list[tuple]:
+    """(id, lat, lon, kind, brand, operator, direction) from an Overpass JSON export, GeoJSON,
+    GPX (overpass turbo's Export menu has all three) or a CSV with lat/lon columns."""
+    text = path.read_text(encoding="utf-8", errors="replace")
+    head = text.lstrip()[:200].lower()
+    out = []
+
+    def tagged(t: dict, ident, lat, lon):
+        if lat is None or lon is None:
+            return
+        t = {str(k).lower(): v for k, v in (t or {}).items()}
+        out.append((str(ident) if ident is not None else f"{float(lat):.6f},{float(lon):.6f}",
+                    float(lat), float(lon),
+                    t.get("surveillance:type") or t.get("surveillance") or None,
+                    t.get("manufacturer") or t.get("brand") or None, t.get("operator") or None,
+                    t.get("camera:direction") or t.get("direction") or None))
+    if head.startswith("{") or head.startswith("["):
+        data = json.loads(text)
+        if isinstance(data, dict) and "elements" in data:                       # Overpass JSON
+            for el in data["elements"]:
+                c = el.get("center") or {}
+                tagged(el.get("tags"), f"{el.get('type', 'node')}/{el.get('id')}",
+                       el.get("lat", c.get("lat")), el.get("lon", c.get("lon")))
+        else:                                                                   # GeoJSON
+            feats = data.get("features", []) if isinstance(data, dict) else data
+            for ft in feats:
+                g = ft.get("geometry") or {}
+                if g.get("type") != "Point":
+                    continue
+                props = ft.get("properties") or {}
+                tagged(props.get("tags", props), props.get("@id") or ft.get("id") or props.get("id"),
+                       g["coordinates"][1], g["coordinates"][0])
+    elif "<gpx" in head or "<?xml" in head:                                     # GPX waypoints
+        import xml.etree.ElementTree as ET
+        root = ET.fromstring(text)
+        for wpt in root.iter():
+            if wpt.tag.rsplit("}", 1)[-1] != "wpt":
+                continue
+            name = next((c.text for c in wpt if c.tag.rsplit("}", 1)[-1] == "name"), None)
+            tagged({}, name, wpt.get("lat"), wpt.get("lon"))
+    else:                                                                       # CSV
+        rows = list(csv.DictReader(text.splitlines()))
+        for r in rows:
+            r = {k.strip().lower(): (v or "").strip() for k, v in r.items() if k}
+            lat = r.get("lat") or r.get("latitude") or r.get("y")
+            lon = r.get("lon") or r.get("lng") or r.get("longitude") or r.get("x")
+            try:
+                tagged(r, r.get("id") or r.get("@id") or r.get("osm_id"), float(lat), float(lon))
+            except (TypeError, ValueError):
+                continue
+    return out
+
+
+def apply_cameras(con) -> None:
+    """Give each located device the nearest known camera within 1 km (camera_m and its spot)."""
+    for col, typ in (("camera_m", "DOUBLE"), ("camera_id", "VARCHAR"),
+                     ("camera_lat", "DOUBLE"), ("camera_lon", "DOUBLE")):
+        con.execute(f"ALTER TABLE networks ADD COLUMN IF NOT EXISTS {col} {typ}")
+    con.execute("UPDATE networks SET camera_m = NULL, camera_id = NULL, camera_lat = NULL, camera_lon = NULL "
+                "WHERE camera_m IS NOT NULL OR camera_id IS NOT NULL")
+    if not con.execute("SELECT count(*) FROM known_cameras").fetchone()[0]:
+        return
+    con.execute(f"""
+        UPDATE networks n SET camera_m = c.m, camera_id = c.id, camera_lat = c.lat, camera_lon = c.lon
+        FROM (
+            SELECT type, mac, min(d) AS m, arg_min(id, d) AS id, arg_min(lat, d) AS lat,
+                   arg_min(lon, d) AS lon
+            FROM (SELECT n.type, n.mac, k.id, k.lat, k.lon,
+                         1000 * {km_between("n.est_lat", "n.est_lon", "k.lat", "k.lon")} AS d
+                  FROM networks n
+                  JOIN known_cameras k ON abs(k.lat - n.est_lat) < 0.01 AND abs(k.lon - n.est_lon) < 0.02
+                  WHERE n.est_lat IS NOT NULL)
+            WHERE d <= 1000
+            GROUP BY type, mac
+        ) c
+        WHERE n.type = c.type AND n.mac = c.mac""")
+
+
+def camera_html(r: dict, loaded: bool = True) -> str:
+    """A popup line on the nearest known camera, with links to check it; once cameras are
+    loaded, a device with none within 1 km says so rather than saying nothing."""
+    if r.get("camera_m") is None:
+        return ('<div style="margin-top:4px"><b>Nearest known camera</b>: none within 1 km</div>'
+                if loaded else "")
+    ident = html.escape(str(r["camera_id"] or ""))
+    osm = ""
+    if re.fullmatch(r"(node|way)/\d+", r["camera_id"] or ""):
+        osm = (f' · <a href="https://www.openstreetmap.org/{ident}" target="_blank" '
+               f'rel="noopener">{ident}</a>')
+    return (f'<div style="margin-top:4px"><b>Nearest known camera</b>: {r["camera_m"]:.0f} m'
+            f'{osm}<br>{coord_links(r["camera_lat"], r["camera_lon"])}</div>')
+
+
+def data_bbox(con) -> tuple[float, float, float, float] | None:
+    """(south, west, north, east) around where you've driven, padded a little."""
+    r = con.execute("""
+        SELECT quantile_cont(lat, 0.01), quantile_cont(lon, 0.01),
+               quantile_cont(lat, 0.99), quantile_cont(lon, 0.99)
+        FROM sightings WHERE lat IS NOT NULL AND NOT (lat = 0 AND lon = 0)""").fetchone()
+    if r is None or r[0] is None:
+        return None
+    pad = 0.03
+    return (round(r[0] - pad, 4), round(r[1] - pad, 4), round(r[2] + pad, 4), round(r[3] + pad, 4))
+
+
+def cmd_cameras(args):
+    con = connect(args.db)
+    what = args.what or "status"
+    if what == "query":
+        bb = data_bbox(con)
+        if not bb:
+            sys.exit("No located sightings yet, so there's no area to ask about. Ingest a drive first.")
+        print("Paste this into https://overpass-turbo.eu and press Run. The map doesn't move to the\n"
+              "results: click the magnifying glass (zoom to data), or check the Data tab. Then\n"
+              "Export > raw OSM data (JSON; GeoJSON or GPX work too) and:  wd.py cameras import FILE\n")
+        print(OVERPASS_QUERY.format(s=bb[0], w=bb[1], n=bb[2], e=bb[3]))
+        print('\nEvery kind of surveillance camera instead: nwr["man_made"="surveillance"](...).  '
+              "Just a count: change the last line to  out count;")
+        return
+    if what == "import":
+        if not args.files:
+            sys.exit("Which file? wd.py cameras import FILE...   (wd.py cameras query shows how to get one)")
+        rows = []
+        for f in args.files:
+            path = Path(f).expanduser()
+            if not path.is_file():
+                sys.exit(f"No such file: {f}")
+            try:
+                got = camera_rows_from(path)
+            except (ValueError, json.JSONDecodeError) as e:
+                sys.exit(f"Couldn't read {f}: {e}")
+            print(f"  {path.name}: {len(got):,} cameras")
+            rows += [(*r, path.name) for r in got]
+        if not rows:
+            sys.exit("No camera locations found in that. Export raw OSM data (JSON), GeoJSON or GPX "
+                     "from overpass turbo, or a CSV with lat and lon columns.")
+        con.execute("BEGIN")
+        if not args.add:
+            con.execute("DELETE FROM known_cameras")
+        now = datetime.now()
+        con.executemany("INSERT INTO known_cameras VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        [(*r, now) for r in rows])
+        con.execute("DELETE FROM known_cameras WHERE rowid NOT IN "
+                    "(SELECT min(rowid) FROM known_cameras GROUP BY id)")         # the same camera twice
+        con.execute("COMMIT")
+        n = con.execute("SELECT count(*) FROM known_cameras").fetchone()[0]
+        print(f"{'Added; now' if args.add else 'Loaded'} {n:,} known cameras.")
+        if has_networks(con):
+            apply_cameras(con)
+            near = con.execute(f"SELECT count(*) FROM networks WHERE camera_m <= {CAMERA_NEAR_M}").fetchone()[0]
+            print(f"{near:,} of your devices are within {CAMERA_NEAR_M} m of one.")
+            if query_by_name(con, "surveillance"):
+                print("Camera-like devices nobody has mapped yet:  wd.py report @surveillance unmapped\n"
+                      "On a map, each with its nearest known camera:  wd.py sql @surveillance -m -p")
+        return
+    if what == "clear":
+        con.execute("DELETE FROM known_cameras")
+        if has_networks(con):
+            apply_cameras(con)
+        print("Removed the known cameras.")
+        return
+    n, src, when = con.execute("SELECT count(*), string_agg(DISTINCT source, ', '), max(imported_at) "
+                               "FROM known_cameras").fetchone()
+    if not n:
+        print("No known cameras loaded. To check camera-like devices against DeFlock's map:\n"
+              "  1. wd.py cameras query    prints an Overpass query for the area you've driven\n"
+              "  2. run it at https://overpass-turbo.eu and Export the result (JSON, GeoJSON or GPX)\n"
+              "  3. wd.py cameras import FILE\n"
+              "Then the filter words `mapped` and `unmapped`, and `camera=..150` (metres), work, and map\n"
+              "popups show the nearest known camera.")
+        return
+    print(f"{n:,} known cameras from {src}, loaded {fmt(when)}.")
+    print_table(con, "By kind and maker", """
+        SELECT coalesce(kind, '?') AS kind, coalesce(brand, '?') AS maker, count(*) AS cameras
+        FROM known_cameras GROUP BY ALL ORDER BY cameras DESC LIMIT 12""")
+    if has_networks(con) and networks_current(con):
+        print_table(con, "Your devices near them", f"""
+            SELECT count(*) FILTER (WHERE camera_m <= {CAMERA_NEAR_M}) AS within_{CAMERA_NEAR_M}m,
+                   count(*) FILTER (WHERE camera_m <= 1000) AS within_1km
+            FROM networks""")
 
 
 # --------------------------------------------------------------------------- report
@@ -2319,12 +3435,15 @@ def cmd_report(args):
     top = int(args.top)
     where = filter_sql(args, con)
     # Every section reads these views, so the whole report follows the filters.
-    con.execute(f"CREATE OR REPLACE TEMP VIEW nets AS SELECT * FROM networks WHERE {where}")
+    make_nets(con, where)
     con.execute("""CREATE OR REPLACE TEMP VIEW sights AS
                    SELECT s.* FROM sightings s SEMI JOIN nets n ON n.mac = s.mac AND n.type = s.type""")
     if where != "TRUE":
         n = con.execute("SELECT count(*) FROM nets").fetchone()[0]
         print(f"Filtered to {n:,} devices: {describe_filters(args)}")
+        if n == 0:
+            hint = no_match_hint(getattr(args, "terms", None))
+            sys.exit(hint or "Nothing matches those filters.")
     pct = "round(100.0 * count(*) / sum(count(*)) OVER (), 1) AS pct"
     bt_types = "('BLE', 'BT')"
 
@@ -2452,8 +3571,8 @@ def cmd_report(args):
         FROM sights WHERE seen_at IS NOT NULL
         GROUP BY 1 ORDER BY 1 DESC LIMIT {top}""")
 
-    if args.map:
-        write_map(con, where, args.map, args)
+    if args.map is not None:
+        write_map(con, where, args.map or auto_map_name(args), args)
 
 
 
@@ -2555,10 +3674,38 @@ def query_categories(con, q: str, cols: set) -> dict | None:
     return out
 
 
+SHORT_FLAGS = "mscpg"     # -m --map, -s --serve, -c --coverage, -p --coords, -g --group-ssid
+
+
+def expand_short_flags(argv: list[str]) -> list[str]:
+    """-scp -> -s -c -p, so bundled map flags work even though -m and -g take optional values."""
+    out = []
+    for a in argv:
+        if re.fullmatch(rf"-[{SHORT_FLAGS}]{{2,}}", a) and len(set(a[1:])) == len(a) - 1:
+            out += [f"-{ch}" for ch in a[1:]]
+        else:
+            out.append(a)
+    return out
+
+
+def auto_map_name(args, query: str | None = None) -> str:
+    """A map file name from what was asked: map-car-devices-list.html, map-not-near-home.html,
+    or map.html when there is nothing to go on."""
+    if query is not None:
+        q = query.strip()
+        words = [q[1:]] if re.fullmatch(r"@[A-Za-z0-9][A-Za-z0-9_-]*", q) else ["sql"]
+    else:
+        words = list(getattr(args, "terms", None) or [])
+    if getattr(args, "where", None):
+        words.append("where")
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", " ".join(words)).strip("-.")[:60].rstrip("-.")
+    return f"map-{slug}.html" if slug else "map.html"
+
+
 def cmd_map(args):
     con = connect(args.db)
     require_networks(con)
-    write_map(con, filter_sql(args, con), args.output, args)
+    write_map(con, filter_sql(args, con), args.output or auto_map_name(args), args)
 
 
 def metres(lat1, lon1, lat2, lon2) -> float:
@@ -2645,6 +3792,70 @@ def convex_hull(pts: list[tuple[float, float]]) -> list[tuple[float, float]]:
 COVERAGE_PLACE_M = 300     # fixes within this of each other are one place
 
 
+def coverage_places(xy: list[tuple[float, float]], link_m: float,
+                    drop_lone_m: float | None = None) -> list[list[tuple[float, float]]]:
+    """Single-linkage groups of points (metres): two points within link_m share a group, so a road
+    heard end to end stays one place. Near-linear: points are bucketed into cells half link_m wide
+    (everything in one cell is within link_m, so a cell joins as a whole), and neighbouring cells
+    are only compared point by point when their bounding boxes can't settle it. With drop_lone_m,
+    a group of one fix with no other fix within that distance (a GPS jump) is dropped, unless
+    that would drop everything."""
+    import math
+    if not xy:
+        return []
+    s = link_m / 2.0
+    cells: dict = {}
+    for p in xy:
+        cells.setdefault((math.floor(p[0] / s), math.floor(p[1] / s)), []).append(p)
+    keys = list(cells)
+    index = {k: i for i, k in enumerate(keys)}
+    box = []
+    for k in keys:
+        ps = cells[k]
+        box.append((min(p[0] for p in ps), max(p[0] for p in ps), min(p[1] for p in ps), max(p[1] for p in ps)))
+    parent = list(range(len(keys)))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    lim2 = link_m * link_m
+    for a, (gx, gy) in enumerate(keys):
+        ax0, ax1, ay0, ay1 = box[a]
+        for dx in range(-2, 3):
+            for dy in range(-2, 3):
+                b = index.get((gx + dx, gy + dy))
+                if b is None or b <= a or find(a) == find(b):
+                    continue
+                bx0, bx1, by0, by1 = box[b]
+                gapx, gapy = max(0.0, bx0 - ax1, ax0 - bx1), max(0.0, by0 - ay1, ay0 - by1)
+                if gapx * gapx + gapy * gapy > lim2:
+                    continue                    # too far apart anywhere
+                spanx, spany = max(ax1, bx1) - min(ax0, bx0), max(ay1, by1) - min(ay0, by0)
+                if spanx * spanx + spany * spany <= lim2 or any(
+                        (p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2 <= lim2
+                        for p in cells[keys[a]] for q in cells[keys[b]]):
+                    parent[find(b)] = find(a)
+    groups: dict = {}
+    for i, k in enumerate(keys):
+        groups.setdefault(find(i), []).extend(cells[k])
+    out = list(groups.values())
+    if drop_lone_m is not None and len(out) > 1:
+        r = math.ceil(drop_lone_m / s)
+        far2 = drop_lone_m * drop_lone_m
+
+        def lone(g):
+            if len(g) != 1:
+                return False
+            (x, y), (gx, gy) = g[0], (math.floor(g[0][0] / s), math.floor(g[0][1] / s))
+            return not any((p[0] - x) ** 2 + (p[1] - y) ** 2 <= far2 and p is not g[0]
+                           for dx in range(-r, r + 1) for dy in range(-r, r + 1)
+                           for p in cells.get((gx + dx, gy + dy), ()))
+        out = [g for g in out if not lone(g)] or out
+    return out
+
+
 def coverage_area(fixes, centre: tuple[float, float], pad_m: float = 20.0):
     """Where a network was heard: one padded convex hull per place, where a place is a set of
     GPS fixes within COVERAGE_PLACE_M of each other (a tag seen on three drives gets three
@@ -2659,33 +3870,7 @@ def coverage_area(fixes, centre: tuple[float, float], pad_m: float = 20.0):
     xy = [((f[1] - clon) * kx, (f[0] - clat) * ky) for f in fixes]
     if not xy:
         return None, 0.0, 0, 0
-    # places: single-linkage on a grid, so a road heard end to end stays one place
-    cell = COVERAGE_PLACE_M
-    grid: dict = {}
-    for i, (x, y) in enumerate(xy):
-        grid.setdefault((int(x // cell), int(y // cell)), []).append(i)
-    parent = list(range(len(xy)))
-
-    def find(i):
-        while parent[i] != i:
-            parent[i] = parent[parent[i]]
-            i = parent[i]
-        return i
-    for (gx, gy), members in grid.items():
-        near = [j for dx in (-1, 0, 1) for dy in (-1, 0, 1) for j in grid.get((gx + dx, gy + dy), [])]
-        for i in members:
-            for j in near:
-                if j > i and math.hypot(xy[i][0] - xy[j][0], xy[i][1] - xy[j][1]) <= cell:
-                    parent[find(j)] = find(i)
-    places: dict = {}
-    for i in range(len(xy)):
-        places.setdefault(find(i), []).append(xy[i])
-    groups = list(places.values())
-    if len(xy) >= 10:     # a lone fix far from every other one: a GPS jump
-        def far(g):
-            return len(g) == 1 and all(math.hypot(g[0][0] - p[0], g[0][1] - p[1]) > 1000
-                                       for h in groups if h is not g for p in h)
-        groups = [g for g in groups if not far(g)] or groups
+    groups = coverage_places(xy, COVERAGE_PLACE_M, drop_lone_m=1000.0 if len(xy) >= 10 else None)
     rings, used = [], []
     for g in groups:
         if len(g) >= 10:  # within a place: drop fixes beyond 1.5 x its 90th percentile distance
@@ -2767,17 +3952,34 @@ def mac_family(mac: str) -> str | None:
 
 def leader_clusters(items: list, pos, meters: float) -> list[list]:
     """Greedy clusters: each item joins the first cluster whose seed is within `meters`.
-    Items should come strongest-first so seeds are the best-placed ones."""
+    Items should come strongest-first so seeds are the best-placed ones. Seeds are kept in a
+    grid with cells at least `meters` wide, so each item only measures against seeds in its
+    own and the eight neighbouring cells (a chain SSID seen across a county has thousands)."""
+    import math
+    if not items:
+        return []
+    ps = [pos(it) for it in items]
+    widest = max(abs(la) for la, _ in ps)
+    dlat = meters / 110000.0 + 1e-9                     # a degree is 110.6-111.7 km: cells >= meters
+    dlon = meters / (110000.0 * max(math.cos(math.radians(min(widest, 89.0))), 0.01)) + 1e-9
+    seeds: list[tuple[float, float]] = []
     clusters: list[list] = []
-    for it in items:
-        la, lo = pos(it)
-        for c in clusters:
-            sla, slo = pos(c[0])
-            if metres(sla, slo, la, lo) <= meters:
-                c.append(it)
-                break
-        else:
+    grid: dict = {}
+    for it, (la, lo) in zip(items, ps):
+        gy, gx = math.floor(la / dlat), math.floor(lo / dlon)
+        best = None
+        for cy in (gy - 1, gy, gy + 1):
+            for cx in (gx - 1, gx, gx + 1):
+                for ci in grid.get((cy, cx), ()):
+                    if (best is None or ci < best) and metres(seeds[ci][0], seeds[ci][1], la, lo) <= meters:
+                        best = ci
+                        break                            # a cell's list is in creation order
+        if best is None:
+            grid.setdefault((gy, gx), []).append(len(clusters))
+            seeds.append((la, lo))
             clusters.append([it])
+        else:
+            clusters[best].append(it)
     return clusters
 
 
@@ -2842,6 +4044,8 @@ class MapData:
         self._popup_ix: dict[str, int] = {}
         self.layers: list[dict] = []
         self.hits: dict[str, list] = {}     # map item id -> flat [lat, lon, rssi, time, ...]
+        self.filter: dict | None = None     # {"title", "vals", "n"}: the security filter, if any
+        self.layer_title: str = ""          # what the colours mean, shown over the layer list
 
     def add_hits(self, wd_id: str, fixes) -> None:
         flat = []
@@ -2865,7 +4069,8 @@ class MapData:
 
     def json(self) -> str:
         # ensure_ascii and "<\/" keep the data from ever closing the <script> it sits in
-        return json.dumps({"popups": self.popups, "layers": self.layers, "hits": self.hits},
+        return json.dumps({"popups": self.popups, "layers": self.layers, "hits": self.hits,
+                           "filter": self.filter, "layerTitle": self.layer_title},
                           ensure_ascii=True, separators=(",", ":")).replace("</", "<\\/")
 
 
@@ -2873,14 +4078,14 @@ def ll(la: float, lo: float) -> list[float]:
     return [round(la, 6), round(lo, 6)]
 
 
-def add_coverage_shape(lay: dict, poly, popup_ix: int, wd_id: str) -> None:
+def add_coverage_shape(lay: dict, poly, popup_ix: int, wd_id: str, f: int = -1) -> None:
     """The area a network was heard over: light fill, dashed outline, drawn behind its dot."""
-    lay["s"].append({"t": "cov", "id": wd_id, "p": popup_ix,     # one ring per place; ~1 m is plenty
+    lay["s"].append({"t": "cov", "id": wd_id, "p": popup_ix, "f": f,     # one ring per place; ~1 m is plenty
                      "ll": [[[round(a, 5), round(b, 5)] for a, b in ring] for ring in poly]})
 
 
 def add_ssid_bubble(data: MapData, lay: dict, g: list[dict], fixes: dict | None = None,
-                    zones=None, wd_id: str = "") -> None:
+                    zones=None, wd_id: str = "", fv: int = -1) -> None:
     """One circle around every network in a group, with a combined popup, plus (with
     --coverage) the area the group was heard over."""
     lat = sum(r["est_lat"] for r in g) / len(g)
@@ -2928,11 +4133,11 @@ def add_ssid_bubble(data: MapData, lay: dict, g: list[dict], fixes: dict | None 
     if fixes is not None:
         data.add_hits(wd_id, [f for r in g for f in fixes.get((r["type"], r["mac"]), [])])
     if poly:
-        add_coverage_shape(lay, poly, pix, wd_id)
+        add_coverage_shape(lay, poly, pix, wd_id, fv)
     lay["s"].append({"t": "bub", "id": wd_id, "p": pix, "c": ll(lat, lon), "r": round(radius, 1),
-                     "tip": f"{label} ({len(g)} BSSIDs)"})
-    # [lat, lon, id, label, rssi, n, popup, is_bubble]
-    lay["d"].append(ll(lat, lon) + [wd_id, label, best, len(g), pix, 1])
+                     "tip": f"{label} ({len(g)} BSSIDs)", "f": fv})
+    # [lat, lon, id, label, rssi, n, popup, is_bubble, security-filter index]
+    lay["d"].append(ll(lat, lon) + [wd_id, label, best, len(g), pix, 1, fv])
 
 
 def popup_html(fields) -> str:
@@ -2985,33 +4190,54 @@ window.addEventListener("load", function () {
                    (Math.max.apply(null, lo) - Math.min.apply(null, lo)) * 1.2e10;
     }, 0);
   }
+  var recs = [], off = {};            // per layer: its shapes and dots, for the security filter
+  function shown(f) { return f == null || f < 0 || !off[f]; }
   D.layers.forEach(function (lay) {
     var fg = window[lay.fg], cl = window[lay.cl], c = lay.c;
+    var rec = {fg: fg, cl: cl, shapes: [], dots: []};
+    recs.push(rec);
     lay.s.forEach(function (s) { s.z = size(s); });
     lay.s.sort(function (a, b) { return b.z - a.z; });
     lay.s.forEach(function (s) {
       var o = s.t === "cov"
         ? {color: c, weight: 1.5, dashArray: "5 4", fill: true, fillColor: c, fillOpacity: 0.08}
         : {color: c, weight: 2, fill: true, fillColor: c, fillOpacity: 0.2, radius: s.r};
-      o.wdId = s.id; o.wdRole = s.t; o.wdPopup = s.p; o.wdSize = s.z;
+      o.wdId = s.id; o.wdRole = s.t; o.wdPopup = s.p; o.wdSize = s.z; o.wdF = s.f;
       var l = s.t === "cov" ? L.polygon(s.ll, o) : L.circle(s.c, o);
       if (s.tip) l.bindTooltip(esc(s.tip));
       fg.addLayer(l);
+      rec.shapes.push({l: l, f: s.f});
     });
     var clustered = [];
-    lay.d.forEach(function (d) {      // [lat, lon, id, label, rssi, n, popup, is_bubble]
+    lay.d.forEach(function (d) {      // [lat, lon, id, label, rssi, n, popup, is_bubble, filter]
       var bub = d[7] === 1;
       var o = bub ? {radius: 4, weight: 0, fill: true, fillColor: c, fillOpacity: 0.9}
                   : {radius: 5, weight: 1, color: c, fill: true, fillColor: c, fillOpacity: 0.8};
       o.wdId = d[2]; o.wdRole = "dot"; o.wdLabel = d[3]; o.wdKind = lay.k; o.wdRssi = d[4]; o.wdN = d[5];
-      o.wdBub = bub;
+      o.wdBub = bub; o.wdF = d[8];
       var ix = d[6], m = L.circleMarker([d[0], d[1]], o);
       m.bindPopup(function () { return P[ix] + coordLine(m); }, {maxWidth: 340});
       if (bub) fg.addLayer(m);
       else { m.bindTooltip(esc(d[3])); clustered.push(m); }
+      rec.dots.push({m: m, f: d[8], bub: bub});
     });
     cl.addLayers(clustered);          // one bulk add: far faster than adding one by one
   });
+  // Re-add only what the security filter shows, in the original order (big areas underneath).
+  window.wdFilter = D.filter;
+  window.wdLayerTitle = D.layerTitle || "";
+  window.wdFilterOff = off;
+  window.wdFilterApply = function () {
+    recs.forEach(function (rec) {
+      rec.shapes.forEach(function (x) { rec.fg.removeLayer(x.l); });
+      rec.dots.forEach(function (x) { if (x.bub) rec.fg.removeLayer(x.m); });
+      rec.shapes.forEach(function (x) { if (shown(x.f)) rec.fg.addLayer(x.l); });
+      rec.dots.forEach(function (x) { if (x.bub && shown(x.f)) rec.fg.addLayer(x.m); });
+      rec.cl.clearLayers();
+      rec.cl.addLayers(rec.dots.filter(function (x) { return !x.bub && shown(x.f); })
+                               .map(function (x) { return x.m; }));
+    });
+  };
   window.wdPopups = P;
   window.wdHits = D.hits || {};
 });
@@ -3030,6 +4256,10 @@ MAP_UI_CSS = """<style>
 .wd-panel .nm{flex:1 1 auto;min-width:45%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .wd-panel .mt{flex:0 1 auto;color:#666;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .wd-panel .clear{float:right;cursor:pointer;color:#33c}
+.wd-lhead{font-weight:600;margin:0 0 2px}
+.wd-all{font-weight:400;margin-left:6px;font-size:.9em}
+.wd-filter label{display:block;margin:0;cursor:pointer}
+.leaflet-control-layers-list{max-height:70vh;overflow:auto}
 .wd-panel .hits{color:#444;margin:2px 0}
 .wd-focus .marker-cluster{opacity:.15 !important}
 .wd-panel .bar{display:inline-block;width:60px;height:8px;border-radius:2px;vertical-align:middle;
@@ -3161,11 +4391,15 @@ window.addEventListener("load", function () {   // after folium has built the ma
     var rings = L.LineUtil.isFlat(r) ? [r] : (L.LineUtil.isFlat(r[0]) ? r : r.map(function (p) { return p[0]; }));
     return rings.some(function (ring) { return inRing(ring, ll); });
   }
+  function filteredOut(it) {          // hidden by the security filter
+    var l = it.dot || (it.shapes || [])[0], f = l && l.options.wdF;
+    return f != null && f >= 0 && !!(window.wdFilterOff || {})[f];
+  }
   function networksAt(ll) {
     var out = [], p = map.latLngToContainerPoint(ll);
     for (var k in items) {
       var it = items[k];
-      if (it.top && !map.hasLayer(it.top)) continue;            // layer switched off
+      if ((it.top && !map.hasLayer(it.top)) || filteredOut(it)) continue;   // layer or security off
       var hit = (it.shapes || []).some(function (l) {
         return l.options.wdRole === "bub" ? map.distance(l.getLatLng(), ll) <= l.getRadius() : inside(l, ll);
       });
@@ -3232,7 +4466,7 @@ window.addEventListener("load", function () {   // after folium has built the ma
     var b = map.getBounds(), rows = [];
     for (var k in items) {
       var it = items[k];
-      if (!it.dot || (it.top && !map.hasLayer(it.top))) continue;
+      if (!it.dot || (it.top && !map.hasLayer(it.top)) || filteredOut(it)) continue;
       if (b.contains(it.dot.getLatLng())) rows.push(it);
     }
     box.textContent = "";
@@ -3279,10 +4513,135 @@ window.addEventListener("load", function () {   // after folium has built the ma
   }
   map.on("moveend zoomend overlayadd overlayremove", render);
   render();
+
+  // Headings in the layer box, and the security filter as a second section of the same box,
+  // so both read alike and it's clear which list does what.
+  var lbox = document.querySelector(".leaflet-control-layers-list");
+  var overlays = lbox && lbox.querySelector(".leaflet-control-layers-overlays");
+  if (overlays && window.wdLayerTitle) {
+    var th = document.createElement("div");
+    th.className = "wd-lhead";
+    th.textContent = window.wdLayerTitle;
+    overlays.insertBefore(th, overlays.firstChild);
+  }
+  if (window.wdFilter) {
+    var F = window.wdFilter, offs = window.wdFilterOff, boxes = [];
+    var sec = document.createElement("div");
+    sec.className = "wd-filter";
+    if (lbox) lbox.appendChild(Object.assign(document.createElement("div"),
+                                             {className: "leaflet-control-layers-separator"}));
+    var h = L.DomUtil.create("div", "wd-lhead", sec);
+    h.textContent = F.title + " (all layers) ";
+    var all = L.DomUtil.create("a", "wd-all", h);
+    all.href = "#"; all.textContent = "all / none";
+    F.vals.forEach(function (v, i) {
+      var row = L.DomUtil.create("label", "", sec), span = L.DomUtil.create("span", "", row);
+      var cb = L.DomUtil.create("input", "leaflet-control-layers-selector", span);
+      cb.type = "checkbox"; cb.checked = true;
+      var t = L.DomUtil.create("span", "", span);
+      t.textContent = " " + v + " (" + F.n[i].toLocaleString() + ")";
+      cb.addEventListener("change", function () { offs[i] = !cb.checked; window.wdFilterApply(); render(); });
+      boxes.push(cb);
+    });
+    all.addEventListener("click", function (e) {
+      e.preventDefault();
+      var on = boxes.some(function (b) { return !b.checked; });
+      boxes.forEach(function (b, i) { b.checked = on; offs[i] = !on; });
+      window.wdFilterApply(); render();
+    });
+    if (lbox) lbox.appendChild(sec);
+    else {                                     // no layer box (shouldn't happen): a box of its own
+      var Own = L.Control.extend({options: {position: "topright"}, onAdd: function () {
+        sec.className += " leaflet-control-layers leaflet-control-layers-expanded";
+        L.DomEvent.disableClickPropagation(sec);
+        return sec;
+      }});
+      new Own().addTo(map);
+    }
+  }
   window.wdUI = {select: select, items: items, selected: function () { return selected; },
                   networksAt: networksAt, pick: pick, hitCount: function () { return hitLayer.getLayers().length; }};
 });
 """
+
+
+LAYER_MODES = {
+    "auto": "chosen from what you asked for",
+    "kind": "one per category",
+    "security": "by security",
+    "type": "by device type (Wi-Fi, BLE, Bluetooth Classic)",
+    "vendor": "by maker (the 12 commonest; the rest together)",
+    "class": "by Bluetooth device class",
+    "tag": "by signature tag",
+    "camera": "by distance to the nearest known camera (wd.py cameras)",
+    "none": "one layer for everything",
+}
+LAYER_TITLES = {"kind": "Layers: colour = category", "security": "Layers: colour = security",
+                "type": "Layers: colour = device type", "vendor": "Layers: colour = maker",
+                "class": "Layers: colour = device class", "tag": "Layers: colour = signature",
+                "camera": "Layers: colour = known camera nearby",
+                "none": "Layers"}
+CAMERA_LAYERS = {   # label -> colour, nearest first
+    f"known camera within {CAMERA_NEAR_M} m": "#2e7d32",
+    f"known camera {CAMERA_NEAR_M}-{CAMERA_FAR_M} m: can't tell": "#f9a825",
+    f"no known camera within {CAMERA_FAR_M} m": "#c62828",
+}
+LAYER_REST = {"other", "other makers", "unknown maker", "unknown class", "no signature"}
+TYPE_LABELS = {"WIFI": "Wi-Fi", "BLE": "BLE", "BT": "Bluetooth Classic"}
+
+
+def security_label(r: dict) -> str:
+    """What the security filter calls a device: its Wi-Fi security, or its kind of Bluetooth."""
+    if r["type"] == "WIFI":
+        return r["security"] or "Unknown"
+    return TYPE_LABELS.get(r["type"], r["type"] or "other")
+
+
+def choose_layers(asked: str, rows: list[dict], cats, terms, cameras_loaded: bool = False) -> str:
+    """The map's layers: what was asked for, else a query's categories, else whatever fits:
+    signature tags when the filter is about tags, device class for Bluetooth-only maps (or maker
+    when few have a class), security for Wi-Fi."""
+    if asked != "auto":
+        if asked == "kind" and not cats:
+            print("--layers kind needs a query with a kind or category column; using security.")
+            return "security"
+        if asked == "camera" and not cameras_loaded:
+            print("--layers camera needs known cameras: see wd.py cameras. Using the usual layers.")
+            return choose_layers("auto", rows, cats, terms)
+        return asked
+    if cats:
+        return "kind"
+    words = [t.lower() for t in terms or []]
+    if any(w == "tagged" or w.startswith(("tag=", "tag~", "tags=", "tags~")) for w in words):
+        return "tag"
+    if rows and all(r["type"] != "WIFI" for r in rows):
+        with_class = sum(1 for r in rows if r["device_class"])
+        return "class" if with_class >= 0.3 * len(rows) else "vendor"
+    return "security"
+
+
+def layer_labeller(mode: str, rows: list[dict], cats):
+    """A function giving each device's layer name for the chosen mode."""
+    if mode == "kind":
+        return lambda r: cats.get((r["type"], r["mac"])) or cats.get(r["mac"]) or "other"
+    if mode == "type":
+        return lambda r: TYPE_LABELS.get(r["type"], r["type"] or "other")
+    if mode == "class":
+        return lambda r: r["device_class"] or ("Wi-Fi" if r["type"] == "WIFI" else "unknown class")
+    if mode == "tag":
+        return lambda r: r["tags"][0] if r["tags"] else "no signature"
+    if mode == "camera":
+        near, mid, far = CAMERA_LAYERS
+        return lambda r: (far if r["camera_m"] is None or r["camera_m"] > CAMERA_FAR_M
+                          else near if r["camera_m"] <= CAMERA_NEAR_M else mid)
+    if mode == "none":
+        return lambda r: "devices"
+    if mode == "vendor":
+        def maker(r):
+            return r["vendor"] if r["type"] == "WIFI" else r["bt_company"]
+        top = {v for v, _ in collections.Counter(maker(r) for r in rows if maker(r)).most_common(12)}
+        return lambda r: (maker(r) if maker(r) in top else "other makers") if maker(r) else "unknown maker"
+    return lambda r: (r["security"] if r["type"] == "WIFI" else r["type"]) or "other"
 
 
 def write_map(con, where: str, output: str, args):
@@ -3297,7 +4656,7 @@ def write_map(con, where: str, output: str, args):
         SELECT type, mac, ssid, security, vendor, bt_company, mfgr_id, channel, band,
                best_rssi, first_seen, last_seen, n_sightings, wps, sessions, tags, device_class,
                random_addr, est_lat, est_lon, drives, spread_km, twin_with, ssid_history,
-               security_history, is_new
+               security_history, is_new, camera_m, camera_id, camera_lat, camera_lon
         FROM networks
         WHERE est_lat IS NOT NULL AND {where}
         ORDER BY last_seen DESC NULLS LAST
@@ -3306,6 +4665,9 @@ def write_map(con, where: str, output: str, args):
     rows = [dict(zip(cols, r)) for r in cur.fetchall()]
     if not rows:
         print("Nothing to map with those filters (or none of the devices has a location).")
+        hint = no_match_hint(getattr(args, "terms", None))
+        if hint:
+            print(hint)
         return
     if len(rows) > limit:
         rows = rows[:limit]
@@ -3341,13 +4703,25 @@ def write_map(con, where: str, output: str, args):
     cats = getattr(args, "categories", None)    # a query's own kind / category column
     if cats is None:
         cats = categories_from_terms(con, getattr(args, "terms", None))
-    if cats:
-        print(f"Layers: one per category from the query ({len(set(cats.values())):,}).")
+    cams_loaded = bool(con.execute("SELECT count(*) FROM known_cameras").fetchone()[0])
+    mode = choose_layers(getattr(args, "layers", None) or "auto", rows, cats, getattr(args, "terms", None),
+                         cams_loaded)
+    category = layer_labeller(mode, rows, cats)
+    # A second, independent choice: hide or show dots by security, whatever the layers are.
+    filt = None
+    if mode != "security":
+        vals = collections.Counter(security_label(r) for r in rows)
+        if len(vals) > 1:
+            filt = [v for v, _ in vals.most_common()]
+    data = MapData()
+    data.layer_title = LAYER_TITLES.get(mode, "")
+    if filt:
+        data.filter = {"title": "Security filter", "vals": filt, "n": [vals[v] for v in filt]}
+    fidx = {v: i for i, v in enumerate(filt or [])}
 
-    def category(r):
-        if cats:
-            return cats.get((r["type"], r["mac"])) or cats.get(r["mac"]) or "other"
-        return (r["security"] if r["type"] == "WIFI" else r["type"]) or "other"
+    def fval(rs) -> int:
+        return fidx.get(collections.Counter(security_label(r) for r in rs).most_common(1)[0][0], -1) if filt else -1
+    print(f"Layers: {LAYER_MODES[mode]}" + ("; plus a security filter in the layer box" if filt else "") + ".")
 
     groups: dict[str, list] = {}
     bubbles: dict[str, list] = {}
@@ -3360,24 +4734,25 @@ def write_map(con, where: str, output: str, args):
     def n_in(cat):
         return len(groups.get(cat, [])) + sum(len(g) for g in bubbles.get(cat, []))
 
-    data = MapData()
     n_ids = 0
     for i, cat in enumerate(sorted(set(groups) | set(bubbles), key=lambda c: -n_in(c))):
-        fg = folium.FeatureGroup(name=f"{cat} ({n_in(cat):,})")
+        color = COLORS.get(cat, "#555555") if mode == "security" else CAMERA_LAYERS.get(cat) or (
+            "#9e9e9e" if cat in LAYER_REST else QUERY_COLORS[i % len(QUERY_COLORS)])
+        fg = folium.FeatureGroup(name=f'<span style="color:{color}">&#9679;</span> '   # layer names are HTML
+                                      f"{html.escape(str(cat))} ({n_in(cat):,})")
         cluster = MarkerCluster(disableClusteringAtZoom=18).add_to(fg)
         fg.add_to(m)
-        color = QUERY_COLORS[i % len(QUERY_COLORS)] if cats else COLORS.get(cat, "#555555")
         lay = data.layer(fg.get_name(), cluster.get_name(), color, cat)
         for g in bubbles.get(cat, []):
             n_ids += 1
-            add_ssid_bubble(data, lay, g, fixes if coverage else None, zones, wd_id=f"g{n_ids}")
+            add_ssid_bubble(data, lay, g, fixes if coverage else None, zones, wd_id=f"g{n_ids}", fv=fval(g))
         for r in groups.get(cat, []):
             n_ids += 1
             wd_id = f"n{n_ids}"
             maker = r["vendor"] if r["type"] == "WIFI" else (
                 r["bt_company"] or (f"ID {r['mfgr_id']}" if r["mfgr_id"] is not None else None))
             fields = [
-                ("Category", category(r) if cats else None),
+                ("Category", (cats.get((r["type"], r["mac"])) or cats.get(r["mac"])) if cats else None),
                 ("Signatures", ", ".join(r["tags"]) if r["tags"] else None),
                 ("SSID / name", r["ssid"] or "(hidden)"), ("MAC", r["mac"]),
                 ("Type", r["type"]), ("Security", r["security"]), ("Maker", maker),
@@ -3404,17 +4779,17 @@ def write_map(con, where: str, output: str, args):
                     poly = None
             if poly:
                 fields.append(("Heard over", heard_over_text(reach, n_fix, n_places, "the dot")))
-            extra = ""
+            extra = camera_html(r, cams_loaded)
             if coords and mine:
                 best = max(mine, key=lambda f: -999 if f[2] is None else f[2])
-                extra = strongest_html(best[0], best[1], best[2], len(mine))
+                extra += strongest_html(best[0], best[1], best[2], len(mine))
             pix = data.popup(popup_html(fields) + extra)
             if fixes is not None:
                 data.add_hits(wd_id, fixes.get((r["type"], r["mac"]), []))
             if poly:
-                add_coverage_shape(lay, poly, pix, wd_id)
+                add_coverage_shape(lay, poly, pix, wd_id, fval([r]))
             lay["d"].append(ll(r["est_lat"], r["est_lon"]) +
-                            [wd_id, r["ssid"] or f"(hidden) {r['mac']}", r["best_rssi"], 1, pix, 0])
+                            [wd_id, r["ssid"] or f"(hidden) {r['mac']}", r["best_rssi"], 1, pix, 0, fval([r])])
 
     if args.heatmap:
         HeatMap([[r["est_lat"], r["est_lon"]] for r in rows], name="Density heatmap",
@@ -3626,16 +5001,68 @@ def cmd_forget_bench(con, args) -> None:
     auto_build(con, args)
 
 
+UNLOCATED = "(lat IS NULL OR lon IS NULL OR (lat = 0 AND lon = 0))"
+# CYD rows with a time but no GPS of their own get placed on an OUI SPY route on every build,
+# so one imported later can still locate them.
+PLACEABLE = "(source = 'btclassic' AND acc_m IS NULL AND seen_at IS NOT NULL)"
+
+
+def cmd_forget_unlocated(con, args) -> None:
+    """Delete sightings with no location. CYD rows a later OUI SPY route could still place are
+    kept unless --include-cyd. Devices left with no sightings drop out of networks."""
+    cond = UNLOCATED if args.include_cyd else f"{UNLOCATED} AND NOT {PLACEABLE}"
+    rows = con.execute(f"""
+        SELECT source, type, count(*) AS sightings, count(DISTINCT mac) AS devices
+        FROM sightings WHERE {cond} GROUP BY ALL ORDER BY sightings DESC""").fetchall()
+    kept = 0 if args.include_cyd else con.execute(
+        f"SELECT count(*) FROM sightings WHERE {UNLOCATED} AND {PLACEABLE}").fetchone()[0]
+    if not rows:
+        print("No sightings without a location" + (" (other than CYD rows a route could still place)"
+                                                    if kept else "") + ". Nothing to do.")
+        if kept:
+            print(f"  {kept:,} CYD sightings have a time but no position yet. A later OUI SPY export "
+                  "with its route can place them; --include-cyd removes them anyway.")
+        return
+    gone = con.execute(f"""
+        SELECT count(*) FROM (SELECT type, mac FROM sightings GROUP BY type, mac
+                              HAVING bool_and({cond}))""").fetchone()[0]
+    total = sum(r[2] for r in rows)
+    print_rows("Sightings with no location", ["source", "type", "sightings", "devices"], rows)
+    print(f"\n{total:,} sightings; {gone:,} device(s) were only ever heard without a location and "
+          "will disappear.")
+    if kept:
+        print(f"Kept: {kept:,} CYD sightings with a time but no position yet, which a later OUI SPY "
+              "export's route can still place (--include-cyd removes them too).")
+    print("Their files stay listed as imported, so ingesting them again won't bring these rows back.")
+    if args.dry_run:
+        print("(dry run: nothing changed)")
+        return
+    if not args.yes:
+        if input(f"Delete these {total:,} sightings? [y/N] ").strip().lower() not in ("y", "yes"):
+            sys.exit("Nothing changed.")
+    con.begin()
+    fids = [r[0] for r in con.execute(f"SELECT DISTINCT file_id FROM sightings WHERE {cond}").fetchall()]
+    con.execute(f"DELETE FROM sightings WHERE {cond}")
+    for fid in fids:
+        con.execute("UPDATE files SET n_rows = (SELECT count(*) FROM sightings WHERE file_id = ?) "
+                    "WHERE file_id = ?", [fid, fid])
+    con.commit()
+    con.execute("CHECKPOINT")               # let DuckDB reuse the space
+    print(f"Deleted {total:,} sightings.")
+    auto_build(con, args)
+
+
 def cmd_forget(args):
     """Remove imported files (and their rows) whose path contains a pattern."""
     con = connect(args.db)
-    if args.bench:
-        if args.patterns or args.format:
-            sys.exit("forget: --bench works on its own, without path patterns or --format.")
-        return cmd_forget_bench(con, args)
+    if args.bench or args.unlocated:
+        if args.patterns or args.format or (args.bench and args.unlocated):
+            sys.exit("forget: --bench and --unlocated each work on their own, without path patterns "
+                     "or --format.")
+        return cmd_forget_bench(con, args) if args.bench else cmd_forget_unlocated(con, args)
     if not args.patterns and not args.format:
         sys.exit("forget: give part of a file path (wd.py report lists imported files), "
-                 "--format (e.g. rayhunter), or --bench.")
+                 "--format (e.g. rayhunter), --bench or --unlocated.")
     pats = list(args.patterns)
     conds, params = [], []
     if pats:
@@ -3775,40 +5202,55 @@ def query_by_name(con, name: str) -> str | None:
 QUERY_REF = re.compile(r"'(?:[^']|'')*'|--[^\n]*|/\*.*?\*/|@([A-Za-z0-9][A-Za-z0-9_-]*)", re.S)
 
 
-def resolve_query(con, query: str, _depth: int = 0) -> str:
+def resolve_query(con, query: str, _chain: tuple = (), _pending: dict | None = None) -> str:
     """'@name' -> a saved or built-in query. Inside a longer query, each @name becomes that
     query as a subquery, so you can filter or join one:
         SELECT * FROM @car-devices-list WHERE kind = 'dashcam'
-    (an @ inside 'quotes' is left alone, as is a name that isn't a query)."""
+    (an @ inside 'quotes' is left alone, as is a name that isn't a query). A query that reaches
+    itself again through its @names stops with the loop spelled out. _pending holds a query
+    being saved, so the check sees its new text rather than the stored one."""
+    def lookup(name):
+        if _pending and name in _pending:
+            return _pending[name]
+        return query_by_name(con, name)
+
+    def expand(name, found):
+        if name in _chain:
+            loop = " -> ".join("@" + n for n in (*_chain[_chain.index(name):], name))
+            sys.exit(f"@{name} refers back to itself: {loop}")
+        return resolve_query(con, found, (*_chain, name), _pending)
+
     q = query.strip()
     if re.fullmatch(r"@[A-Za-z0-9][A-Za-z0-9_-]*", q):
-        found = query_by_name(con, q[1:])
+        found = lookup(q[1:])
         if found is None:
-            sys.exit(f"No saved or built-in query {q}. List them: wd.py sql")
-        return resolve_query(con, found, _depth + 1) if _depth < 5 else found
+            names = [n for (n,) in con.execute("SELECT name FROM saved WHERE kind = 'query'").fetchall()]
+            hint = did_you_mean(q[1:], [*names, *BUILTIN_QUERIES]).replace("did you mean ", "did you mean @")
+            sys.exit(f"No saved or built-in query {q}" + (hint.replace(" or ", " or @") or ". List them: wd.py sql"))
+        return expand(q[1:], found)
 
     def sub(m):
         if not m.group(1):
             return m.group(0)                       # a quoted string or a comment
-        found = query_by_name(con, m.group(1))
+        found = lookup(m.group(1))
         if found is None:
             return m.group(0)
         if re.sub(r"^(\s*--[^\n]*\n)*", "", found).lstrip().upper().startswith("COPY"):
             sys.exit(f"@{m.group(1)} writes a file (COPY), so it can't be used inside another query.")
-        inner = resolve_query(con, found, _depth + 1) if _depth < 5 else found
-        return "(" + inner.strip().rstrip(";") + "\n)"   # newline ends a trailing -- comment
+        return "(" + expand(m.group(1), found).strip().rstrip(";") + "\n)"   # newline ends a trailing -- comment
     return QUERY_REF.sub(sub, q) if "@" in q else q
 
 
 def cmd_sql(args):
     con = connect(args.db)
+    args.query = " ".join(args.query or []).strip()
     if not args.query:
         list_queries(con)
         return
     asked = args.query.strip()
     args.query = resolve_query(con, args.query)
     print_table(con, "result", args.query)
-    if args.map:
+    if args.map is not None:
         require_networks(con)
         q = args.query.strip().rstrip(";")
         cols = {r[0].lower() for r in con.execute(f"DESCRIBE {q}").fetchall()}
@@ -3818,7 +5260,7 @@ def cmd_sql(args):
             sys.exit("--map needs a 'mac' column in the result (add it to your SELECT)." + hint)
         match = "q.mac = networks.mac" + (" AND q.type = networks.type" if "type" in cols else "")
         args.categories = query_categories(con, q, cols)
-        write_map(con, f"EXISTS (SELECT 1 FROM ({q}\n) q WHERE {match})", args.map, args)
+        write_map(con, f"EXISTS (SELECT 1 FROM ({q}\n) q WHERE {match})", args.map or auto_map_name(args, asked), args)
 
 
 # --------------------------------------------------------------------------- main
@@ -3829,7 +5271,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, epilog=qhelp,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--db", default=DEFAULT_DB, help=f"DuckDB file (default: {DEFAULT_DB})")
-    sub = ap.add_subparsers(dest="cmd", required=True)
+    ap.add_argument("-V", "--version", action="version", version=f"wd.py {__version__}")
+    sub = ap.add_subparsers(dest="cmd")
 
     p = sub.add_parser("ingest", help="load WiGLE CSV(.gz), OUI SPY JSON and Rayhunter zip/ndjson files, or folders")
     p.add_argument("--no-build", action="store_true", help="don't rebuild the networks table afterwards")
@@ -3843,6 +5286,14 @@ def main():
     p.add_argument("--reimport", action="store_true",
                    help="re-read OUI SPY JSON files already imported (adds only what's missing, "
                         "e.g. service UUIDs); WiGLE CSVs are never re-imported")
+    p.add_argument("--wait", action="store_true",
+                   help="wait for the path to appear (an SD card being mounted), import, then stop")
+    p.add_argument("--watch", action="store_true",
+                   help="keep watching: import whenever the card comes back or new files appear")
+    p.add_argument("--notify", action="store_true",
+                   help="desktop notification with the summary (needs notify-send)")
+    p.add_argument("--interval", type=float, default=5, metavar="SECONDS",
+                   help="--wait/--watch: how often to look (default 5)")
     p.set_defaults(func=cmd_ingest)
 
     p = sub.add_parser("lookups", help="download OUI vendor and Bluetooth company ID tables")
@@ -3879,26 +5330,32 @@ def main():
 
     def add_map_opts(p, standalone=False):
         if not standalone:
-            p.add_argument("--map", metavar="FILE", help="also write a map of the same devices")
+            p.add_argument("-m", "--map", metavar="FILE", nargs="?", const="",
+                           help="also write a map of the same devices; with no FILE (or one not "
+                                "ending in .html) it is named after the query or filter words")
         p.add_argument("--limit", type=int, default=30000, help="most devices on a map (default 30000)")
         p.add_argument("--heatmap", action="store_true", help="add a density heatmap layer")
         p.add_argument("--tiles", default="osm",
                        help='basemap: "osm" (default), "none" for no basemap, or a tile URL '
                             'template such as http://localhost:8080/{z}/{x}/{y}.png')
         p.add_argument("--attr", help="attribution text for a custom --tiles URL")
-        p.add_argument("--serve", action="store_true",
+        p.add_argument("-s", "--serve", action="store_true",
                        help="serve the map on localhost and open it (fixes OSM tiles blocked on file://)")
         p.add_argument("--port", type=int, default=8765)
-        p.add_argument("--group-ssid", type=float, nargs="?", const=300.0, default=None, metavar="METERS",
+        p.add_argument("-g", "--group-ssid", type=float, nargs="?", const=300.0, default=None, metavar="METERS",
                        help="draw one bubble per access point (its neighbouring MACs, hidden networks "
                             "included) and per SSID within METERS (default 300), instead of a dot each")
-        p.add_argument("--coverage", action="store_true",
+        p.add_argument("-c", "--coverage", action="store_true",
                        help="also shade the area each network was heard over (from its GPS fixes), "
                             "behind its dot; best with filters that pick a few networks")
-        p.add_argument("--coords", action="store_true",
+        p.add_argument("-p", "--coords", action="store_true",
                        help="draw every spot each network was heard (click one for its coordinates) "
                             "and add the strongest-signal spot to each popup, e.g. to check a "
                             "possible camera against DeFlock / OpenStreetMap")
+        p.add_argument("-l", "--layers", choices=list(LAYER_MODES), default="auto",
+                       help="what the map's layers (and colours) show: " + "; ".join(
+                           f"{k}: {v}" for k, v in LAYER_MODES.items()) + ". When they aren't "
+                           "security, a security filter is added too")
         p.add_argument("--no-routes", action="store_true", help="don't draw OUI SPY drive routes")
         p.add_argument("--no-ray", action="store_true", help="don't show Rayhunter alerts")
         p.add_argument("--ray-level", default="low", choices=["info", "low", "medium", "high"],
@@ -3914,7 +5371,7 @@ def main():
         p.add_argument("--ssid", help="SQL ILIKE pattern, e.g. %%guest%%")
         p.add_argument("--session", help="OUI SPY wardrive ID(s), e.g. L34 or L33,L34")
         p.add_argument("--tag", help="only devices whose signature tags contain this text, e.g. axon")
-        p.add_argument("--where", help="any SQL condition on the networks table, e.g. "
+        p.add_argument("-w", "--where", help="any SQL condition on the networks table, e.g. "
                                        "\"best_rssi > -60 AND vendor ILIKE '%%ubiquiti%%'\"; "
                                        "@NAME stands for a saved query")
 
@@ -3935,7 +5392,8 @@ def main():
     p.set_defaults(func=cmd_channels)
 
     p = sub.add_parser("map", help="write an interactive HTML map")
-    p.add_argument("-o", "--output", default="map.html")
+    p.add_argument("-o", "--output", help="the .html file (default: named after the filter words, "
+                                          "or map.html with none)")
     add_map_opts(p, standalone=True)
     add_filters(p)
     p.set_defaults(func=cmd_map)
@@ -3955,15 +5413,69 @@ def main():
     p = sub.add_parser("fields", help="list the filter words for report, map and export")
     p.set_defaults(func=cmd_fields)
 
+    p = sub.add_parser("wigle", help="write sightings as a WiGLE CSV to upload (new drives only, "
+                                     "home and your own devices left out)")
+    p.add_argument("-o", "--output", help="file name (default wd-wigle-DATE-TIME.csv)")
+    p.add_argument("--all", action="store_true", help="everything, not just files not exported yet "
+                                                      "(and don't mark them)")
+    p.add_argument("--drive", metavar="WHICH", help="one drive: latest, a number from `drive list`, ...")
+    p.add_argument("--source", choices=list(WIGLE_SOURCES), default="all",
+                   help="only one kind of log: cyd (Bluetooth Classic logger), oui-spy, wigle")
+    p.add_argument("--exclude", action="append", metavar="PLACE[,M]",
+                   help="leave out sightings near a saved place or LAT,LON[,M] (default: home, 300 m, "
+                        "if saved; repeatable; `none` for nothing)")
+    p.add_argument("--keep-mine", action="store_true", help="include your own devices (`save mine`)")
+    p.add_argument("--mark-done", nargs="?", const="all", metavar="DATE",
+                   help="mark located sightings as already on WiGLE without writing (all, or from files "
+                        "imported before DATE)")
+    p.add_argument("-n", "--dry-run", action="store_true", help="count, write nothing")
+    p.set_defaults(func=cmd_wigle)
+
+    p = sub.add_parser("drive", help="one drive in numbers (latest by default), or `drive list`")
+    p.add_argument("which", nargs="?", default="latest",
+                   help="latest (default), previous, list, a number from `drive list` (-2 is the one "
+                        "before last), an OUI SPY session ID, or a date")
+    p.add_argument("--top", type=int, default=20)
+    add_map_opts(p, standalone=False)
+    p.set_defaults(func=cmd_drive)
+
+    p = sub.add_parser("changes", help="what appeared, went missing or changed on roads you drive, "
+                                       "recently versus before")
+    p.add_argument("terms", nargs="*", metavar="WORD", help="filter words, as for report")
+    p.add_argument("-d", "--days", type=int, default=30,
+                   help="the recent window, back from the latest drive (default 30)")
+    p.add_argument("--from", dest="window_from", metavar="WHEN",
+                   help="start of the recent window instead: 2026-12-01, or 30d, 2w, 3m back from --to")
+    p.add_argument("--to", dest="window_to", metavar="WHEN",
+                   help="end of the recent window: a date, or a span back from the latest drive "
+                        "(default: the latest drive)")
+    p.add_argument("--top", type=int, default=25)
+    add_filters(p)
+    add_map_opts(p, standalone=False)
+    p.set_defaults(func=cmd_changes)
+
+    p = sub.add_parser("cameras", help="known cameras from DeFlock / OpenStreetMap, to check "
+                                       "camera-like devices against")
+    p.add_argument("what", nargs="?", choices=["status", "query", "import", "clear"],
+                   help="status (default); query: an Overpass query for the area you've driven; "
+                        "import FILE...: load an export (Overpass JSON, GeoJSON, GPX or CSV); clear")
+    p.add_argument("files", nargs="*")
+    p.add_argument("--add", action="store_true", help="import: add to the cameras already loaded")
+    p.set_defaults(func=cmd_cameras)
+
     p = sub.add_parser("save", help="save a filter (@name), place (near=name), query (sql @name), "
                                     "watch (alerts) or mine (your own devices)")
-    p.add_argument("what", choices=list(SAVE_KINDS) + ["list", "rm"])
+    p.add_argument("what", choices=[*SAVE_KINDS, "list", "rm", "import", "test"],
+                   help="what to save; or list, rm NAME, import [FILES or FOLDERS] to load .sql "
+                        "queries (default: the queries folder that comes with wd.py), or test [FILES] "
+                        "to run the '-- test:' lines in them")
     p.add_argument("name", nargs="?")
     p.add_argument("value", nargs="*")
+    p.add_argument("-n", "--dry-run", action="store_true", help="import: show what would change, change nothing")
     p.set_defaults(func=cmd_save)
 
     p = sub.add_parser("forget", help="remove imported files (and their rows) by part of their path, "
-                                      "or bench tests with --bench")
+                                      "bench tests with --bench, or sightings with no location")
     p.add_argument("--no-build", action="store_true", help="don't rebuild the networks table afterwards")
     p.add_argument("patterns", nargs="*", help="e.g. OUI-SPY_wardrive_20261216")
     p.add_argument("--format", metavar="NAME",
@@ -3974,23 +5486,35 @@ def main():
                    help="with --bench: fewer devices than this counts as a test (default 10)")
     p.add_argument("--min-move", type=float, default=200, metavar="METRES",
                    help="with --bench: moving no more than this counts as a test (default 200)")
+    p.add_argument("--unlocated", action="store_true",
+                   help="delete sightings with no location (you confirm the counts first)")
+    p.add_argument("--include-cyd", action="store_true",
+                   help="with --unlocated: also CYD rows that an OUI SPY route imported later "
+                        "could still place")
+    p.add_argument("-n", "--dry-run", action="store_true", help="with --unlocated: show, change nothing")
     p.add_argument("-y", "--yes", action="store_true", help="don't ask for confirmation")
     p.set_defaults(func=cmd_forget)
 
     p = sub.add_parser("sql", help="run a query (or @NAME) and print the result; no query lists them",
                        epilog=qhelp, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("query", nargs="?", help='"SELECT ..." or @NAME (a saved or built-in query)')
+    p.add_argument("query", nargs="*", help='"SELECT ..." or @NAME (a saved or built-in query); '
+                   'quote it if it has * or other characters your shell expands')
     add_map_opts(p)
     p.set_defaults(func=cmd_sql)
 
     # Filter words may sit before or after options (report tag~flock --map x.html not random),
     # so words argparse leaves over are added back to the command's filter words.
     # --group-ssid takes an optional distance; don't let it swallow a following filter word
-    argv = sys.argv[1:]
+    argv = expand_short_flags(sys.argv[1:])
     for i, a in enumerate(argv):
-        if a == "--group-ssid" and not (i + 1 < len(argv)
-                                        and re.fullmatch(r"\d+(\.\d+)?", argv[i + 1])):
+        if a in ("--group-ssid", "-g") and not (i + 1 < len(argv)
+                                                and re.fullmatch(r"\d+(\.\d+)?", argv[i + 1])):
             argv[i] = "--group-ssid=300"
+        # likewise --map takes an optional file: only something ending in .html counts as one
+        if a in ("--map", "-m") and not (i + 1 < len(argv) and argv[i + 1].lower().endswith((".html", ".htm"))):
+            argv[i] = "--map="
+    for parser in (ap, *sub.choices.values()):
+        parser.suggest_on_error = True        # "maybe you meant report?" (Python 3.14+; ignored before)
     args, extra = ap.parse_known_args(argv)
     if extra:
         if hasattr(args, "terms") and not any(x.startswith("-") and not re.fullmatch(r"-\d.*", x)
@@ -4000,6 +5524,8 @@ def main():
             args.value = list(args.value or []) + extra
         else:
             ap.error(f"unrecognized arguments: {' '.join(extra)}")
+    if args.cmd is None:                      # bare `wd.py`: commands plus where things stand
+        args.func = functools.partial(cmd_home, sub=sub)
     try:
         args.func(args)
     except BrokenPipeError:  # e.g. `wd.py report | head`

@@ -13,6 +13,8 @@ On top of that it checks each drive for new devices, possible followers (tracker
 
 ## Setup
 
+Needs Python 3.12 or newer, with DuckDB 1.1+, Folium 0.17+ and, for the TUI, Textual 4.0+ (the oldest versions the tests pass on).
+
 ```bash
 python3 -m venv ~/.venvs/wd && . ~/.venvs/wd/bin/activate
 pip install -r requirements.txt        # duckdb, folium, textual (textual only for the TUI)
@@ -21,17 +23,24 @@ pip install -r requirements.txt        # duckdb, folium, textual (textual only f
 ## Workflow
 
 ```bash
+python wd.py                             # the commands, plus where things stand: devices, drives,
+                                         # new on the latest drive, possible followers, watch hits
 python wd.py ingest ~/wardrive/          # files or folders; already-imported files are skipped (by SHA-256)
 python wd.py ingest ~/Downloads/OUI-SPY_wardrives_*.json   # OUI SPY Recon: Past wardrives > Export everything > JSON
 python wd.py lookups                     # once: OUI vendors + Bluetooth SIG company IDs (needs internet)
+python wd.py save import                 # once, and after updating: the query collection in queries/
 python wd.py build                       # rebuild networks; ingest, forget, lookups, update-lists and
                                          # signatures do this automatically (--no-build to skip); its
                                          # --max-accuracy and --rssi-window settings are remembered
+python wd.py drive                       # the latest drive in numbers (drive list: all of them)
 python wd.py report                      # text summary
 python wd.py check                       # new on the latest drive, followers, evil twins, watchlist
+python wd.py changes                     # what appeared, went missing or changed on your usual roads
 python wd.py map --serve                 # interactive map in your browser (see below)
 python wd.py channels near=home,300      # how crowded each Wi-Fi channel is around a place
 python wd.py export -o networks.geojson  # or .csv / .parquet for QGIS, Kepler.gl, pandas
+python wd.py wigle                       # new drives as a WiGLE CSV to upload (home left out)
+python wd.py cameras                     # check camera-like devices against DeFlock's map (see below)
 python wd.py sql                         # list built-in queries; run one with: wd.py sql @NAME
 python wd.py sql "SELECT ..."            # or your own
 ```
@@ -46,6 +55,15 @@ python wd.py forget --bench --min-devices 5 --min-move 100
 ```
 
 Each command lists what it will remove and asks before changing anything (`-y` skips the question). `--bench` works per drive: an OUI SPY export holding several drives loses only the test ones. Logs without drive IDs (WiGLE, the CYD) count as one drive per file. Movement is measured across the middle 90% of positions, so a single GPS jump doesn't count as going somewhere, and logs with no location count as not moving. Bench tests stay listed as imported, so ingesting the same card or export again doesn't bring them back. Rayhunter recordings are never included in `--bench`.
+
+Sightings with no location (no GPS fix yet, or a 0,0 fix) can be deleted on their own:
+
+```bash
+python wd.py forget --unlocated -n      # what would go: counts by source, and devices that would vanish
+python wd.py forget --unlocated         # asks first; -y skips that
+```
+
+CYD Bluetooth Classic rows that have a time but no GPS of their own are kept: every build places them on an OUI SPY route point within 60 seconds, so importing that drive's export later still locates them. `--include-cyd` deletes those too. As with the rest of `forget`, the files stay listed as imported, so ingesting them again won't bring the rows back.
 
 ### Map basemap
 
@@ -92,7 +110,8 @@ Keys are vim-style:
 | `@` | Pick a saved filter or place (`j` `k` to move, Enter to add) |
 | `y` / `Y` | Copy the selected device's MAC / every MAC matching the filter, one per line (uses `wl-copy` or `xclip` if installed, else the terminal's clipboard) |
 | `b` | Rebuild, after an `ingest` in another terminal |
-| `F1` | The filter-word reference (`j` `k` `gg` `G` scroll, `q` or Esc closes) |
+| `?` | Help: every key, the `:` commands, filter-word examples and the full filter-word list (`j` `k` `gg` `G` scroll, `q` or Esc closes; also `:help`) |
+| `F1` | Just the filter-word reference (also `:fields`) |
 | `q` | Quit |
 
 `m` writes `wd-map.html` and opens it in your browser through a small local web server, so the OpenStreetMap tiles load. Routes, Rayhunter alerts and `not near=` all apply, as in the CLI.
@@ -115,6 +134,7 @@ python wd.py fields                                  # the full list
 |---|---|
 | `field=value` | Exact match, case-insensitive. `field=a,b,c` matches any of them. |
 | `field~text` | Contains the text. |
+| `AA:BB:CC:DD:EE:FF` | A bare address is short for `mac=AA:BB:CC:DD:EE:FF` (dashes work too). |
 | `field=lo..hi` | Range, for numbers and dates. Either end can be left off: `rssi=-65..`, `first=..2026-11-30`. |
 | `not WORD` | Negates the next word, e.g. `not hidden` or `not near=home,300`. `!WORD` also works (`!hidden`), except in bash, where `!` triggers history expansion. |
 | `@name` | A saved filter. |
@@ -144,14 +164,17 @@ python wd.py fields                                  # the full list
 | `near` | within a distance of a point or saved place (default 500 m) | `near=51.50,-0.12,300`, `near=home,300` |
 | `drives` | number of drives it was on (an OUI SPY session, or a day for other logs) | `drives=3..` |
 | `spread` | km between the farthest places it was seen | `spread=2..` |
+| `travel` | most km it stayed in range during one drive: moving with you | `travel=2..` |
+| `camera` | metres to the nearest known camera (`wd.py cameras`); empty when none is within 1 km | `camera=..150` |
 
 Flags, used on their own as a single word: `wifi`, `ble`, `wps`, `tkip` (TKIP only), `hidden` (Wi-Fi with no SSID; `not hidden` still keeps Bluetooth devices, nameless ones included, so add `type=wifi` for named Wi-Fi only), `random` (random address: the locally-administered bit for Wi-Fi, OUI SPY's random-address flag for Bluetooth), `tagged` (any signature match) and `located` (has a location estimate). These come from `build`'s history checks (see [Checks](#checks-whats-new-followers-evil-twins-watchlist)):
 
 - `new`: first seen on the latest drive.
-- `follower`: on 3+ drives over 2+ days, 1+ km apart, and not one of yours.
+- `follower`: on 3+ drives over 2+ days, heard 1+ km apart or carried 2+ km with you within one drive, and not one of yours.
 - `twin`: a same-named Wi-Fi network with another kind of security is within 300 m.
 - `changed`: Wi-Fi whose SSID or kind of security changed over time.
 - `mine`: matches one of your own devices.
+- `mapped` / `unmapped`: a known camera (DeFlock / OpenStreetMap, loaded with `wd.py cameras import`) is within 150 m of the device's estimated spot, or none is within 400 m. In between, the estimate can't tell. `wd.py report @surveillance unmapped` lists camera-like devices nobody has mapped yet.
 
 #### Dates
 
@@ -193,12 +216,105 @@ python wd.py check new type=ble       # filter words narrow any check
 ```
 
 - **New on the latest drive:** devices first seen on the most recent drive, signature matches first, then strongest signal.
-- **Possible followers:** devices seen on 3 or more drives, on at least 2 different days, with sightings 1 km or more apart. A tag, phone or car hotspot that keeps turning up wherever you go shows up here. Your own devices will too, until you mark them: `python wd.py save mine my-phone mac=AA:BB:CC:DD:EE:FF`. Bluetooth devices that rotate random addresses rarely repeat, so this mostly catches fixed-address devices. Many trackers and older gadgets use those.
+- **Possible followers:** devices seen on 3 or more drives, on at least 2 different days, and either heard 1 km or more apart or carried 2 km or more with you within one drive. A tag, phone or car hotspot that keeps turning up wherever you go shows up here. Each one is sorted by how it behaves across your drives:
+  - *keeps crossing your path*: heard in passing, in different places. These are the ones worth watching.
+  - *where you start or end*: only heard around where drives begin or finish (home, work, a regular stop), so probably not following you.
+  - *with you the whole drive*: in range from start to finish, which usually means your own phone, car or tag, or a passenger's. These get a ready-made line to mark them: `python wd.py save mine my-phone mac=AA:BB:CC:DD:EE:FF`.
+
+  The table shows each device's typical share of a drive in range and how often it was there at the start and end. Bluetooth devices that rotate random addresses rarely repeat, so this mostly catches fixed-address devices. Many trackers and older gadgets use those.
 - **Same name, another kind of security nearby:** an open or WEP copy of a password-protected network within 300 m, or a personal copy of an enterprise one. That's the classic shape of an evil twin, though misconfigured access points look the same. Only broad families are compared (open, WEP, password, enterprise), so a mesh mixing WPA2 and WPA3, or an OWE transition pair, doesn't count.
 - **Changed over time:** a BSSID that was renamed, or whose security family changed, between sightings.
 - **Watchlist:** devices you save with `python wd.py save watch NAME WORDS...` (any filter words: `mac=…`, `ssid~"AXIS"`, `tag~flock`). `ingest` reports hits in the files it just imported; `check watch` shows all-time hits.
 
 The same results work as filter words everywhere: `wd.py map follower --coverage --serve` maps where each possible follower was heard.
+
+### One drive: `drive`
+
+```bash
+python wd.py drive                  # the latest drive
+python wd.py drive list             # every drive, numbered, with distance, devices and new devices
+python wd.py drive 12               # one from the list (-2 is the one before last), a session ID, or a date
+python wd.py drive previous -m -s   # with a map: devices new on that drive and ones seen before
+```
+
+A drive is an OUI SPY session, or a calendar day for other logs. The summary gives the time and distance (along the GPS fixes, skipping jumps faster than 250 km/h), devices per km, how many were heard for the first time, signature matches (with the nearest known camera, once those are loaded), possible followers on that drive and watchlist hits. Drives under 0.5 km or 10 devices are flagged as likely bench tests, which `wd.py forget --bench` can remove.
+
+### What changed on your routes: `changes`
+
+```bash
+python wd.py changes                    # the last 30 days (of your data) against everything before
+python wd.py changes --days 7           # a shorter recent window
+python wd.py changes --from 2026-11-01 --to 2026-11-30
+python wd.py changes tagged -m -s       # filter words narrow it; -m maps it, one layer per kind of change
+```
+
+Only spots you drove in both periods count, so driving somewhere new doesn't flood the list:
+
+- **Appeared:** first heard in the recent window, at a spot you'd passed on 2 or more earlier drives without hearing it.
+- **Gone:** on 2 or more earlier drives, then not heard on 2 or more recent drives past its spot.
+- **Security changed:** Wi-Fi whose security family (open, WEP, password, enterprise) differs between the two periods. A network that turned open is listed first.
+- **Renamed:** a different SSID on the same address.
+
+The windows count back from your latest drive, not from today, so old data still compares sensibly. `check changes` is narrower: Wi-Fi whose name or security changed at any point.
+
+### Known cameras: checking against DeFlock
+
+DeFlock's ALPR map is built from OpenStreetMap, where cameras are tagged `man_made=surveillance` and `surveillance:type=ALPR`. Load the ones around where you drive, and every located device gets the distance to the nearest one:
+
+```bash
+python wd.py cameras query          # an Overpass query for the area you've driven
+# run it at https://overpass-turbo.eu (the map doesn't move to the results: use "zoom to data"
+# or the Data tab), then Export > raw OSM data (JSON); GeoJSON or GPX work too
+python wd.py cameras import export.json
+python wd.py report @surveillance unmapped     # camera-like devices nobody has mapped yet
+python wd.py sql @surveillance -m -p -s -l camera   # on a map, coloured by whether a known camera is near
+python wd.py cameras                           # what's loaded; `cameras import --add` adds more files
+```
+
+On the map, `-l camera` (`--layers camera`) makes the layers green for a known camera within 150 m, amber for 150 to 400 m (the estimate can't tell), and red for none within 400 m. Popups give the distance and a link to the nearest one, or say there's none within 1 km. The query's own categories stay in each popup.
+
+A CSV with `lat` and `lon` columns works as well. Re-import whenever DeFlock's map grows. `import` replaces what's loaded unless you add `--add`. The distance is measured from the device's estimated position, which can be 50 to 100 m off for a fixed transmitter, so `mapped` allows 150 m and `unmapped` needs 400 m. `@surveillance` lists the distance as `known_camera_m`. A camera-like device with no known camera nearby is a lead, not proof: look before mapping anything.
+
+### Uploading to WiGLE: `wigle`
+
+```bash
+python wd.py wigle                   # files not exported yet -> wd-wigle-DATE-TIME.csv, then marks them
+python wd.py wigle --mark-done       # once: say everything so far is already on WiGLE
+python wd.py wigle --drive latest -n # one drive; -n counts without writing
+python wd.py wigle --source cyd      # only the Bluetooth Classic logger's sightings
+```
+
+WiGLE takes Wi-Fi, Bluetooth Classic, Bluetooth LE and cell towers. This writes the first three (nothing here logs cells) in WiGLE's CSV 1.4 format, one row per located sighting, ready to upload at [wigle.net/uploads](https://wigle.net/uploads). That includes the CYD's Bluetooth Classic devices, which no app uploads otherwise. Before anything is written:
+
+- everything within 300 m of a saved place named `home` is left out (`save place home LAT,LON`). `--exclude PLACE[,M]` adds more places, and `--exclude none` turns it off.
+- your own devices (`save mine`) are left out. `--keep-mine` keeps them.
+
+Each run takes only sightings not exported yet, so it's safe to run after every drive. That's tracked per sighting, so CYD rows that an OUI SPY route places after an export go out with the next one. `--all` writes everything again without marking anything. If you've been uploading from OUI SPY Recon, run `--mark-done` once first so those drives aren't sent twice. It marks only what's located at that moment.
+
+### Importing automatically: `ingest --wait` / `--watch`
+
+```bash
+python wd.py ingest /run/media/$USER/CYD --wait --notify     # wait for the card, import it, stop
+python wd.py ingest /run/media/$USER/CYD ~/wardrive/inbox --watch --notify   # the card, plus a folder you drop exports into
+```
+
+`--wait` waits for the path to appear (an SD card being mounted), imports it once the files stop changing, and stops. Give folders rather than shell wildcards: a wildcard is expanded once, when the command starts. `--watch` keeps going: it imports again whenever the card comes back or new files appear in a folder. `--notify` sends a desktop notification (via `notify-send`, from libnotify) with the summary: new devices, watchlist hits, possible followers crossing your path, and new camera-like devices with no known camera nearby. Watchlist hits and crossing followers make it urgent. `--interval` sets how often it looks (default 5 seconds).
+
+To have it running whenever you're logged in, a systemd user service works. Save as `~/.config/systemd/user/wd-watch.service`, adjusting the paths:
+
+```ini
+[Unit]
+Description=Import wardriving logs when the card is inserted
+
+[Service]
+ExecStart=/usr/bin/python3 %h/github/wd/wd.py --db %h/github/wd/wardrive.duckdb ingest /run/media/%u/CYD --watch --notify
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
+Then `systemctl --user enable --now wd-watch`. Only one program can write to the database at a time, so an import that finds the TUI open waits and tries again.
 
 ### Channel congestion
 
@@ -222,6 +338,54 @@ python wd.py sql "SELECT * FROM @cafes WHERE security = 'Open'" --map open-cafes
 
 `--map` draws the devices whose `mac` is in the result, so a query that counts devices (one row per group) can't be mapped: keep a one-row-per-device version alongside it. If the result has a `category` or `kind` column, the map's layer list uses it (one layer and colour per category, e.g. dashcam, phone key, hotspot) instead of security types. Inside a longer query, `@NAME` stands for that saved or built-in query as a subquery, so you can filter, join or count one without copying it; an `@` inside quotes or a comment is left alone. A query with a `mac` column also works as a filter word, anywhere filter words do: `wd.py map @car-devices-list sec=open --serve`, `wd.py report not @car-devices-list`, or in the TUI's filter box. Its map gets one layer per `kind`/`category`. (A saved filter with the same name wins.) Saved queries can use other saved queries, and so can `--where` on `map`, `report` and `export`: `wd.py map type=wifi --where "mac NOT IN (SELECT mac FROM @car-devices-list)"` maps Wi-Fi without the cars.
 
+#### The query collection
+
+The `queries/` folder holds more queries, one `.sql` file each. Load (or update) them all with:
+
+```bash
+python wd.py save import            # the queries folder next to wd.py; -n shows what would change
+python wd.py save import my-queries/ extra.sql   # or your own files and folders
+```
+
+Each file becomes a saved query named after the file (`car-devices.sql` is `@car-devices`), and its first `-- comment` line is the description. A `-- replaces: old-name` line removes a query that one replaced. Every file is checked first, together, so one can use another; if any fails, nothing changes. Run it again after updating wd to pick up new and improved patterns. Queries you saved under the same name are overwritten (the summary lists them), so keep your own under other names.
+
+| Query | What it finds |
+|---|---|
+| `@car-devices` | car devices by kind: phone keys, hotspots, dashcams, OBD/telematics, head units, accessories |
+| `@car-devices-list` | the same, one row per device (mappable: wd sql @car-devices-list -m) |
+| `@car-oui` | devices by maker: automakers, factory suppliers, aftermarket stereos, dashcams, telematics |
+| `@car-oui-list` | the same, one row per device (mappable) |
+| `@enterprise-ssids` | 802.1X networks: offices, schools, eduroam |
+| `@export-names` | write wd-names.csv: device names and makers, no MACs or locations |
+| `@export-wifi-shapes` | write wd-wifi-shapes.csv: Wi-Fi name patterns (letters/digits masked), no MACs or locations |
+| `@isp-defaults` | networks still on an internet provider's or router maker's default name (mappable) |
+| `@isp-defaults-summary` | the same, counted, with each provider's share of all Wi-Fi |
+| `@moving-wifi` | Wi-Fi that travelled 1.5+ km within one drive: cars, phone hotspots, buses (mappable) |
+| `@neighborhood-regulars` | devices on 4+ days that never move: your baseline |
+| `@odd-24-channels` | makers whose 2.4 GHz APs sit off channels 1/6/11 |
+| `@printers-tvs` | printers, TVs and soundbars, over Wi-Fi Direct and Bluetooth (mappable) |
+| `@printers-tvs-summary` | the same, counted |
+| `@public-wifi` | chain, hotel, apartment and campus Wi-Fi (mappable) |
+| `@public-wifi-summary` | the same, counted, with how many are open |
+| `@security-by-month` | WPA3, weak security and 6 GHz share by month first seen |
+| `@skimmer-suspects` | Bluetooth modules with the default names used in card skimmers (HC-05 etc.) |
+| `@smart-home` | smart-home devices by kind and brand: lights, garage, climate, appliances, cameras... (mappable) |
+| `@smart-home-summary` | the same, counted |
+| `@surveillance` | ALPR, cameras, body cams, drones, gunshot sensors, with why each matched (mappable) |
+| `@surveillance-summary` | the same, counted by category and how it matched |
+| `@teslas` | Teslas by their phone-key Bluetooth name (one name per car, from its VIN) |
+
+Each file can carry its own tests: `-- test:` lines with a made-up device and what the query should say about it.
+
+```sql
+-- test: ssid=Hotspot47FA vendor="AUMOVIO Systems, Inc." -> built-in hotspot
+-- test: ssid=Dash-12345 -> none
+```
+
+Fields are `networks` columns (`type` defaults to `WIFI`; list columns such as `tags` take `a,b`). A test passes when the device's row contains the expected text in some column, or, for `none`, when the device doesn't show up at all. `python wd.py save test` runs every test in `queries/` (or the files you name) against an empty table holding just that one device. CI runs them too, so tightening one pattern can't quietly break another. Test lines aren't saved with the query.
+
+Patterns are matched on names and makers only. A match means "looks like", not proof: check a surveillance candidate against DeFlock with `--coords` before reporting it anywhere.
+
 A `-- comment` on the query's first line becomes its description. `wd.py -h` and `wd.py sql -h` list every query, built-in and saved, with descriptions; the saved ones are left out while another program (such as the TUI) has the database open. A saved query with the same name as a built-in one replaces it. `save list` shows everything saved, and `save rm NAME` removes one.
 
 ### Filters, and mapping what you're looking at
@@ -232,6 +396,27 @@ A `-- comment` on the query's first line becomes its description. `wd.py -h` and
 python wd.py report tag~flock --map flock.html --serve
 python wd.py report ble rssi=-65.. days=2.. --map close-ble.html
 python wd.py sql "SELECT mac, ssid, vendor FROM networks WHERE vendor ILIKE '%espressif%' AND type='WIFI'" --map esp.html
+```
+
+Leave out the file name and one is made from what you asked: `report tag~flock -m` writes `map-tag-flock.html`, `sql @car-devices-list -m` writes `map-car-devices-list.html`, and `map` without `-o` does the same (plain `map.html` with no filter words). Only a name ending in `.html` is taken as the file, so `--map` can come before filter words.
+
+Short forms of the map options, which can be bundled (`-msc`):
+
+| Short | Long | |
+|---|---|---|
+| `-m` | `--map [FILE]` | also write a map (`report`, `sql`) |
+| `-s` | `--serve` | open it in your browser through a local web server |
+| `-c` | `--coverage` | shade where each network was heard |
+| `-p` | `--coords` | every point it was heard, with coordinates |
+| `-g` | `--group-ssid [M]` | one bubble per access point and nearby same-named networks |
+| `-l` | `--layers MODE` | what the layers and colours show (below) |
+| `-w` | `--where SQL` | any SQL condition (`report`, `map`, `export`, `channels`, `check`) |
+
+What the map's layers show is picked from what you asked for: a query's `kind` or `category` column if it has one, signature tags when the filter is about tags (`tag~flock`, `tagged`), device class for a Bluetooth-only map (or maker, when few devices have a class), and security for anything else. `--layers` (`-l`) chooses instead: `security`, `type`, `vendor` (the 12 commonest makers, the rest together), `class`, `tag`, `camera` (distance to the nearest known camera), `kind` or `none`. The layer box says what the colours mean and puts a colour dot by each layer. Whenever the layers aren't security, the same box gets a **Security filter** section that hides or shows dots on every layer by security (and by kind of Bluetooth), so `wd.py sql @isp-defaults -m` can show only the open ISP routers. In the TUI: `:map layers vendor`.
+
+```bash
+python wd.py report tag~flock -ms   # report, then the same devices on a map in your browser
+python wd.py map follower -csp      # possible followers: where each was heard, every spot, served
 ```
 
 `sql --map` maps the devices in the query's result, which needs a `mac` column (and a `type` column, if you want to tell a Wi-Fi and a Bluetooth device with the same MAC apart).
@@ -377,11 +562,12 @@ MAC-prefix rules only identify devices with a globally unique address. Bluetooth
 | table | contents |
 |---|---|
 | `files` | one row per imported log: path, hash, WiGLE format version, device model |
-| `sightings` | every raw row: mac, ssid, auth_mode, seen_at, channel, frequency, rssi, lat, lon, alt_m, acc_m, rcois, mfgr_id, type, plus session, node and source (`wigle` or `oui-spy`) |
+| `sightings` | every raw row: mac, ssid, auth_mode, seen_at, channel, frequency, rssi, lat, lon, alt_m, acc_m, rcois, mfgr_id, type, plus session, node and source (`wigle`, `oui-spy` or `btclassic`) |
 | `wardrives` | OUI SPY wardrive sessions: id, label, start_ts, end_ts, and the raw record |
 | `tracks` | OUI SPY drive routes: session, node, segment, seq, ts, lat, lon |
 | `ray_recordings`, `ray_alerts`, `ray_gps` | Rayhunter recordings, their alerts (with `real_ts`, location and `loc_source`), and their GPS fixes |
 | `networks` | built by `build`: one row per (type, mac), with derived columns below |
+| `known_cameras` | cameras loaded with `wd.py cameras import`: id, lat, lon, kind, brand, operator, direction, source |
 | `oui`, `bt_company` | lookup tables |
 
 The derived columns in `networks` are:
@@ -396,7 +582,8 @@ The derived columns in `networks` are:
 - `first_seen`, `last_seen`, `n_sightings`, `n_days`, `best_rssi`.
 - `sessions` and `nodes`: lists of the OUI SPY wardrives and boards that heard the device.
 - `random_addr`: whether the address is random. For Wi-Fi this is the locally administered bit. For Bluetooth it's OUI SPY's `rnd` flag, and it's empty for Bluetooth devices only seen in WiGLE CSVs.
-- `drives`, `drive_days`, `spread_km`: how many drives the device was on (an OUI SPY session, or a calendar day for other logs), on how many days, and the km between the farthest places it was seen. `is_new` is true when its first drive is the latest one.
+- `drives`, `drive_days`, `spread_km`, `travel_km`: how many drives the device was on (an OUI SPY session, or a calendar day for other logs), on how many days, the km between the farthest places it was seen (by each drive's average position), and the most km it stayed in range within one drive. `is_new` is true when its first drive is the latest one.
+- `camera_m`, `camera_id`, `camera_lat`, `camera_lon`: the nearest known camera within 1 km, if any.
 - `twin_with`: for Wi-Fi, the security families (open, WEP, password, enterprise) of same-named networks within 300 m that differ from this one's.
 - `ssid_history` and `security_history`: for Wi-Fi seen with more than one SSID or security family, the values in the order they were first seen.
 - `rnd`, `appearance`, `device_class`, `adv_flags`: OUI SPY's random-address flag, the advertised GAP appearance value and its category name, and the advertising flags byte. They're kept in `device_info` and refreshed from the newest export each time one is imported.
@@ -432,11 +619,11 @@ DuckDB's own CLI also has a browser UI (`duckdb -ui wardrive.duckdb`) that's han
 
 ## Development
 
-`python tests/smoke.py` runs the whole pipeline (ingest, build, report, map, export, forget) on made-up data in a temporary folder. It needs no network and none of your own data.
+`python tests/smoke.py` runs the whole pipeline (ingest, build, report, map, export, forget, changes, drive, followers, cameras, the WiGLE export and the query collection's own tests) on made-up data in a temporary folder. It needs no network and none of your own data.
 
 GitHub runs these on every push and pull request (`.github/`):
 
-- **CI:** ruff checks for real bugs, and the smoke test runs on Python 3.12 and the newest release.
+- **CI:** ruff checks for real bugs, and the smoke test runs on Python 3.12 and the newest release, plus once with the oldest library versions `requirements.txt` allows.
 - **CodeQL:** GitHub's security scan, also run weekly. Results appear under Security, then Code scanning.
 - **Dependabot:** weekly PRs for new duckdb, folium and textual releases (each one runs the smoke test), and monthly PRs for the Actions themselves.
 
